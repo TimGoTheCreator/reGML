@@ -44,23 +44,41 @@ jobs:
   windows:
     name: Windows
     runs-on: windows-latest
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-cache
+      VCPKG_DISABLE_METRICS: 1
     steps:
       - uses: actions/checkout@v4
+      - name: Cache vcpkg packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\vcpkg-cache
+          key: windows-vcpkg-x64-rel-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: windows-vcpkg-x64-rel-
       - name: Install dependencies
-        run: vcpkg install bzip2:x64-windows libpng:x64-windows libvorbis:x64-windows sdl2:x64-windows
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          New-Item -ItemType Directory -Force triplets | Out-Null
+          Copy-Item "$env:VCPKG_INSTALLATION_ROOT/triplets/x64-windows.cmake" triplets/x64-windows-rel.cmake
+          Add-Content triplets/x64-windows-rel.cmake "`nset(VCPKG_BUILD_TYPE release)"
+          vcpkg install --overlay-triplets=triplets bzip2:x64-windows-rel libpng:x64-windows-rel libvorbis:x64-windows-rel sdl2:x64-windows-rel
       - name: Configure and build
+        shell: pwsh
         run: |
           cmake -S . -B build -A x64 `
-            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_UNITY_BUILD=ON `
+            -DCMAKE_UNITY_BUILD_BATCH_SIZE=8 `
             -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
-            -DVCPKG_TARGET_TRIPLET=x64-windows
-          cmake --build build --config Release --parallel
+            -DVCPKG_OVERLAY_TRIPLETS="$PWD/triplets" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-rel
+          cmake --build build --config Release --parallel -- /m /p:UseMultiToolTask=true /p:EnforceProcessCountAcrossBuilds=true
       - name: Run tests
         shell: pwsh
         run: |
           $env:SDL_VIDEODRIVER = 'dummy'
           $env:SDL_RENDER_DRIVER = 'software'
-          ctest --test-dir build --output-on-failure -C Release
+          ctest --test-dir build --output-on-failure -C Release --parallel
       - name: Try package screenshot
         continue-on-error: true
         shell: pwsh
@@ -72,7 +90,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force release/windows-x64 | Out-Null
           Copy-Item build/Release/regml.exe release/windows-x64/
-          Get-ChildItem "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows/bin" -Filter '*.dll' |
+          Get-ChildItem "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows-rel/bin" -Filter '*.dll' |
             Copy-Item -Destination release/windows-x64/
       - uses: actions/upload-artifact@v4
         with:
