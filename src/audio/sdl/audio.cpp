@@ -272,19 +272,28 @@ struct GameAudio::Stream {
     long rate = 0;
     int channels = 0;
     std::ifstream file_stream;
+    std::string file_path;
     const Package *package = nullptr;
     std::size_t package_offset = 0, package_length = 0;
     ov_callbacks callbacks{};
     OggVorbis_File ogg_file{};
     std::vector<float> samples;
-    explicit Stream(const Clip &clip) : bytes(clip.compressed), samples(8192) {
+    bool stream_eof = false;
+    explicit Stream(const Clip &clip) : bytes(clip.compressed), samples(8196) {
         package = clip.package;
         package_offset = clip.package_offset;
         package_length = clip.package_length;
         if (!clip.file_path.empty()) {
-#if REGML_PS2
+            file_path = clip.file_path;
+#if REGML_PS2 || REGML_WIIU
             if (ov_fopen(clip.file_path.c_str(), &ogg_file) < 0)
                 throw Error(ErrorKind::malformed, "streaming Ogg file could not be opened");
+            const auto *info = ov_info(&ogg_file, -1);
+            if (!info)
+                throw Error(ErrorKind::malformed, "streaming Ogg headers are unavailable");
+            rate = info->rate;
+            channels = info->channels;
+            return;
 #else
             file_stream.open(clip.file_path, std::ios::binary);
             if (!file_stream)
@@ -296,8 +305,13 @@ struct GameAudio::Stream {
             if (stream.file_stream.is_open()) {
                 if (!size)
                     return std::size_t{0};
+                if (stream.file_stream.eof() && !stream.file_stream.bad())
+                    stream.file_stream.clear();
                 stream.file_stream.read(static_cast<char *>(ptr), static_cast<std::streamsize>(size * count));
-                return static_cast<std::size_t>(stream.file_stream.gcount()) / size;
+                const auto got = static_cast<std::size_t>(stream.file_stream.gcount());
+                if (stream.file_stream.eof() && !stream.file_stream.bad())
+                    stream.file_stream.clear();
+                return got / size;
             }
             const auto available = stream.package ? stream.package_length - stream.position
                                                   : stream.bytes.size() - stream.position;
@@ -338,6 +352,8 @@ struct GameAudio::Stream {
         callbacks.tell_func = [](void *context) {
             auto &stream = *static_cast<Stream *>(context);
             if (stream.file_stream.is_open()) {
+                if (stream.file_stream.eof() && !stream.file_stream.bad())
+                    stream.file_stream.clear();
                 const auto position = stream.file_stream.tellg();
                 return position < 0 ? -1L : static_cast<long>(position);
             }
@@ -362,6 +378,10 @@ struct GameAudio::Stream {
         count = 0;
 #if REGML_PS2
         decoded_end = 0;
+#endif
+#if REGML_PS2 || REGML_WIIU
+        if (!file_path.empty())
+            return ov_fopen(file_path.c_str(), &ogg_file) == 0;
 #endif
         return ov_open_callbacks(this, &ogg_file, nullptr, 0, callbacks) == 0;
     }
@@ -398,27 +418,48 @@ struct GameAudio::Stream {
                     samples[i * static_cast<std::size_t>(channels) + static_cast<std::size_t>(c)] = pcm[c][i];
         }
 #else
-        if (frame < begin || frame >= begin + count) {
-            auto cursor = ov_pcm_tell(&ogg_file);
-            if (cursor < 0)
-                return false;
-            if (static_cast<std::uint64_t>(cursor) != frame &&
-                ov_pcm_seek(&ogg_file, static_cast<ogg_int64_t>(frame)) < 0) {
-                return false;
+        if (frame < begin || (!stream_eof && count > 1 && frame >= begin + count - 1) ||
+            (stream_eof && frame >= begin + count) || count == 0) {
+            const bool sequential_edge = !stream_eof && count >= 2 && frame == begin + count - 1;
+            const std::size_t write_offset = sequential_edge ? 2 : 0;
+            if (sequential_edge) {
+                for (std::size_t k = 0; k < 2; ++k)
+                    for (int c = 0; c < channels; ++c)
+                        samples[k * static_cast<std::size_t>(channels) + static_cast<std::size_t>(c)] =
+                            samples[(count - 2 + k) * static_cast<std::size_t>(channels) +
+                                    static_cast<std::size_t>(c)];
+            } else {
+                stream_eof = false;
+                auto cursor = ov_pcm_tell(&ogg_file);
+                if (cursor < 0)
+                    return false;
+                if (static_cast<std::uint64_t>(cursor) != frame &&
+                    ov_pcm_seek(&ogg_file, static_cast<ogg_int64_t>(frame)) < 0) {
+                    return false;
+                }
             }
             int section = 0;
             float **pcm = nullptr;
             const auto read = ov_read_float(&ogg_file, &pcm, 4096, &section);
-            if (read <= 0)
+            if (read < 0)
                 return false;
-            const auto *info = ov_info(&ogg_file, section);
-            if (!info || info->channels != channels || info->rate != rate)
-                return false;
-            begin = frame;
-            count = static_cast<std::size_t>(read);
-            for (std::size_t i = 0; i < count; ++i)
-                for (int c = 0; c < channels; ++c)
-                    samples[i * static_cast<std::size_t>(channels) + static_cast<std::size_t>(c)] = pcm[c][i];
+            if (read == 0) {
+                if (!sequential_edge)
+                    return false;
+                stream_eof = true;
+                begin = frame - 1;
+                count = 2;
+            } else {
+                const auto *info = ov_info(&ogg_file, section);
+                if (!info || info->channels != channels || info->rate != rate)
+                    return false;
+                begin = sequential_edge ? (frame - 1) : frame;
+                count = write_offset + static_cast<std::size_t>(read);
+                for (long i = 0; i < read; ++i)
+                    for (int c = 0; c < channels; ++c)
+                        samples[(write_offset + static_cast<std::size_t>(i)) * static_cast<std::size_t>(channels) +
+                                static_cast<std::size_t>(c)] = pcm[c][i];
+            }
         }
 #endif
         const auto a = frame - begin, b = std::min(a + 1, count - 1);
@@ -797,11 +838,14 @@ GameAudio::Clip *GameAudio::load(int id) {
         if (external && std::memcmp(signature, "OggS", sizeof(signature)) == 0) {
             Stream probe(*clip);
             const auto total = ov_pcm_total(&probe.ogg_file, -1);
-            if (!probe.rate || probe.channels < 1 || probe.channels > 2 || total <= 0 ||
-                total > 100'000'000 / probe.channels)
+            if (!probe.rate || probe.channels < 1 || probe.channels > 2)
+                throw Error(ErrorKind::unsupported, "unsupported Ogg channel/rate profile");
+            if (total > 100'000'000 / probe.channels)
                 throw Error(ErrorKind::unsupported, "Ogg duration exceeds clip limit");
-            clip->streamed_frames = static_cast<std::size_t>(static_cast<double>(total) * 48000 /
-                                                             static_cast<double>(probe.rate));
+            clip->streamed_frames =
+                total > 0 ? static_cast<std::size_t>(static_cast<double>(total) * 48000 /
+                                                     static_cast<double>(probe.rate))
+                          : 48'000 * 60 * 60;
             if (clip->streamed_frames > 50'000'000)
                 throw Error(ErrorKind::unsupported, "resampled audio exceeds limit");
             clip->gain = sound.gain;
@@ -1095,24 +1139,56 @@ void GameAudio::mix(std::span<float> out, double playback_rate) noexcept {
                 else
                     break;
             }
+            const double step = v.pitch * playback_rate;
             if (v.clip->silent) {
-                v.frame += v.pitch * playback_rate;
+                v.frame += step;
                 continue;
             }
-            const auto source = static_cast<std::size_t>(v.frame);
-            float streamed[2]{};
-            if (v.stream && !v.stream->read_frame(v.frame, streamed)) {
-                v.frame = static_cast<double>(length);
-                break;
+            float raw_frame[2]{};
+            if (v.stream) {
+                if (step > 1.25 && length > 1) {
+                    const double span = std::min(step * 0.25, 0.9);
+                    const double f0 = std::max(0.0, v.frame - span);
+                    const double f1 = std::min(static_cast<double>(length - 1), v.frame + span);
+                    float s0[2]{}, s1[2]{};
+                    if (!v.stream->read_frame(f0, s0)) {
+                        v.frame = static_cast<double>(length);
+                        break;
+                    }
+                    if (!v.stream->read_frame(f1, s1)) {
+                        s1[0] = s0[0];
+                        s1[1] = s0[1];
+                    }
+                    raw_frame[0] = 0.5f * (s0[0] + s1[0]);
+                    raw_frame[1] = 0.5f * (s0[1] + s1[1]);
+                } else if (!v.stream->read_frame(v.frame, raw_frame)) {
+                    v.frame = static_cast<double>(length);
+                    break;
+                }
+            } else {
+                auto sample_linear = [&](double pos, std::size_t c) -> float {
+                    const double clamped = std::clamp(pos, 0.0, static_cast<double>(length - 1));
+                    const auto a = static_cast<std::size_t>(clamped);
+                    const auto b = (a + 1 < length) ? (a + 1) : (v.loop ? std::size_t{0} : a);
+                    const auto t = static_cast<float>(clamped - std::floor(clamped));
+                    return v.clip->stereo[a * 2 + c] * (1.0f - t) + v.clip->stereo[b * 2 + c] * t;
+                };
+                if (step > 1.25 && length > 1) {
+                    const double span = std::min(step * 0.25, 1.0);
+                    for (std::size_t c = 0; c < 2; ++c)
+                        raw_frame[c] =
+                            0.5f * (sample_linear(v.frame - span, c) + sample_linear(v.frame + span, c));
+                } else {
+                    for (std::size_t c = 0; c < 2; ++c)
+                        raw_frame[c] = sample_linear(v.frame, c);
+                }
             }
             const auto group_volume =
                 f < group_frames_left ? group_start + group_step * static_cast<double>(f + 1) : group_target;
-            for (std::size_t c = 0; c < 2; ++c) {
-                const auto sample = (v.stream ? streamed[c] : v.clip->stereo[source * 2 + c]) *
-                                    static_cast<float>(v.gain * v.clip->gain * group_volume);
-                out[f * 2 + c] += sample;
-            }
-            v.frame += v.pitch * playback_rate;
+            const auto gain_scale = static_cast<float>(v.gain * v.clip->gain * group_volume);
+            for (std::size_t c = 0; c < 2; ++c)
+                out[f * 2 + c] += raw_frame[c] * gain_scale;
+            v.frame += step;
         }
     }
     std::erase_if(voices_, [](const auto &p) {
