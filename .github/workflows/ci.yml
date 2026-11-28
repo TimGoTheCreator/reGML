@@ -46,7 +46,6 @@ jobs:
     name: Windows
     runs-on: windows-latest
     env:
-      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-cache
       VCPKG_DISABLE_METRICS: 1
     steps:
       - uses: actions/checkout@v4
@@ -54,10 +53,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}\vcpkg-cache
-          key: windows-vcpkg-x64-rel-${{ hashFiles('.github/workflows/ci.yml') }}
+          key: windows-vcpkg-x64-rel-v1
           restore-keys: windows-vcpkg-x64-rel-
       - name: Install dependencies
         shell: pwsh
+        env:
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-cache
         run: |
           New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
           New-Item -ItemType Directory -Force triplets | Out-Null
