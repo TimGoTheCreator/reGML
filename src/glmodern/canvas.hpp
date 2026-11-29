@@ -94,6 +94,15 @@ public:
                            std::uint32_t tint,
                            double opacity);
 
+    void copy_surface(const GLModernCanvas &source, double x, double y);
+    void copy_surface_part(const GLModernCanvas &source,
+                           double left,
+                           double top,
+                           double width,
+                           double height,
+                           double x,
+                           double y);
+
     void flush();
 
     void font(int id) noexcept { (void)id; }

@@ -960,6 +960,17 @@ int main(int argc, char **argv) {
              composite.draw_surface(surface, 1, 1, -4, 4, 37, 0x3366cc, 0);
              composite.draw_surface(surface, 1, 1, 2, -2, 0, 0xffffff, -0.2);
              check(composite.hash() == unchanged, "invisible surface draws preserve the destination");
+             composite.clear(0xff00ff);
+             composite.copy_surface(surface, 1, 1);
+             check(composite.pixel(1, 1) == 0x80ffffff && composite.pixel(2, 1) == 0xffff0000 &&
+                       composite.pixel(1, 2) == 0 && composite.pixel(0, 0) == 0xffff00ff,
+                   "copy_surface overwrites destination pixels without blending");
+             composite.clear(0x112233);
+             composite.copy_surface_part(surface, -1, 0, 2, 1, 0, 2);
+             check(composite.pixel(0, 2) == 0xff332211 && composite.pixel(1, 2) == 0x80ffffff,
+                   "copy_surface_part clips source bounds and preserves alignment");
+             composite.copy_surface_part(composite, 1, 2, 1, 1, 2, 2);
+             check(composite.pixel(2, 2) == 0x80ffffff, "copy_surface_part handles self-copy");
              error_is(regml::ErrorKind::vm, [&] { canvas.alpha(std::numeric_limits<double>::quiet_NaN()); });
              error_is(regml::ErrorKind::unsupported, [&] { regml::Canvas invalid(0, 16); });
          }},

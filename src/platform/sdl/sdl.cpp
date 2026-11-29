@@ -1259,7 +1259,7 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
     try {
         game = std::make_unique<GameSession>(package, options.seed, options.save_directory,
                                              video_window ? video_window->gamepad_state() : GamepadState{},
-                                             options.start_room);
+                                             options.start_room, options.boot_frames);
         trace_stage("session.ready", game.get());
     } catch (const Error &error) {
 #if !REGML_PS2

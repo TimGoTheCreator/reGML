@@ -412,14 +412,15 @@ int command(int argc, char **argv) {
                 options.opengl = false;
             else if (flag == "--frames" || flag == "--screenshot" || flag == "--input-script" ||
                      flag == "--seed" || flag == "--save-dir" || flag == "--speed" ||
-                     flag == "--start-room" || flag == "--profile-log") {
+                     flag == "--start-room" || flag == "--boot-frames" || flag == "--profile-log") {
                 if (++i >= argc)
                     throw regml::Error(regml::ErrorKind::usage, "missing value for " + std::string(flag));
                 if (flag == "--frames") {
                     options.frame_limit = parse_index(argv[i]);
                     if (options.frame_limit == 0)
                         throw regml::Error(regml::ErrorKind::usage, "--frames must be positive");
-                } else if (flag == "--screenshot")
+                } else if (flag == "--boot-frames")
+                    options.boot_frames = parse_index(argv[i]); else if (flag == "--screenshot")
                     options.screenshot = argv[i];
                 else if (flag == "--save-dir")
                     options.save_directory = argv[i];

@@ -585,6 +585,53 @@ std::uint32_t gl_gpu_pixel(int x, int y) {
            (static_cast<std::uint32_t>(rgba[1]) << 8) | rgba[2];
 }
 
+std::uint32_t gl_gpu_surface_pixel(std::uint32_t surface_id, int x, int y) {
+    if (surface_id == s_bound_surface_id) {
+        return gl_gpu_pixel(x, y);
+    }
+    ensure_initialized();
+    if (s_dirty) {
+        s_batcher.flush();
+        s_dirty = false;
+    }
+
+    GLuint target_fbo = 0;
+    int target_height = s_main_vp_saved && s_main_vp[3] > 0 ? s_main_vp[3] : s_main_height;
+    if (surface_id != 0) {
+        const auto it = s_surfaces.find(surface_id);
+        if (it == s_surfaces.end()) {
+            return 0;
+        }
+        const auto &fbo = it->second;
+        if (x < 0 || y < 0 || x >= fbo->width() || y >= fbo->height()) {
+            return 0;
+        }
+        target_fbo = fbo->fbo_id();
+        target_height = fbo->height();
+    }
+
+    GLint prev_fbo = 0;
+    if (glGetIntegerv) {
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+    }
+    if (glBindFramebuffer) {
+        glBindFramebuffer(GL_FRAMEBUFFER, target_fbo);
+    }
+
+    std::uint8_t rgba[4]{0, 0, 0, 255};
+    if (glReadPixels && target_height > 0) {
+        glReadPixels(x, target_height - 1 - y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    }
+
+    if (glBindFramebuffer) {
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prev_fbo));
+    }
+
+    return (static_cast<std::uint32_t>(rgba[3]) << 24) |
+           (static_cast<std::uint32_t>(rgba[0]) << 16) |
+           (static_cast<std::uint32_t>(rgba[1]) << 8) | rgba[2];
+}
+
 bool gl_gpu_readback(int width, int height, std::span<std::uint32_t> pixels) noexcept {
     if (width <= 0 || height <= 0 ||
         pixels.size() < static_cast<std::size_t>(width) * static_cast<std::size_t>(height)) {

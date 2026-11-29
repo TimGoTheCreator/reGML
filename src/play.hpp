@@ -20,6 +20,7 @@ struct PlayOptions {
     std::optional<std::uint32_t> seed;
     std::filesystem::path save_directory;
     std::string start_room;
+    std::size_t boot_frames = 0;
 };
 struct PlayReport {
     std::size_t frames = 0, instructions = 0;

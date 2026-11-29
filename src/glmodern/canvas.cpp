@@ -641,6 +641,90 @@ void GLModernCanvas::draw_surface_part(const GLModernCanvas &source,
                        col, 0.0f);
 }
 
+void GLModernCanvas::copy_surface(const GLModernCanvas &source, double x, double y) {
+    copy_surface_part(source, 0.0, 0.0, static_cast<double>(source.logical_width_),
+                      static_cast<double>(source.logical_height_), x, y);
+}
+
+void GLModernCanvas::copy_surface_part(const GLModernCanvas &source,
+                                       double left,
+                                       double top,
+                                       double width,
+                                       double height,
+                                       double x,
+                                       double y) {
+    finite(left);
+    finite(top);
+    finite(width);
+    finite(height);
+    finite(x);
+    finite(y);
+
+    if (width <= 0.0 || height <= 0.0 || source.width_ <= 0 || source.height_ <= 0 ||
+        width_ <= 0 || height_ <= 0) {
+        return;
+    }
+
+    const double clipped_left = std::max(0.0, left);
+    const double clipped_top = std::max(0.0, top);
+    const double clipped_right = std::min(static_cast<double>(source.logical_width_), left + width);
+    const double clipped_bottom = std::min(static_cast<double>(source.logical_height_), top + height);
+    if (clipped_right <= clipped_left || clipped_bottom <= clipped_top) {
+        return;
+    }
+
+    if (&source == this) {
+        GLModernCanvas temp(source.logical_width_, source.logical_height_);
+        temp.copy_surface_part(source, clipped_left, clipped_top,
+                               clipped_right - clipped_left, clipped_bottom - clipped_top,
+                               0.0, 0.0);
+        copy_surface_part(temp, 0.0, 0.0,
+                          clipped_right - clipped_left, clipped_bottom - clipped_top,
+                          x + (clipped_left - left), y + (clipped_top - top));
+        return;
+    }
+
+    const double draw_x = (x + (clipped_left - left)) * render_scale_;
+    const double draw_y = (y + (clipped_top - top)) * render_scale_;
+    const double draw_width = (clipped_right - clipped_left) * render_scale_;
+    const double draw_height = (clipped_bottom - clipped_top) * render_scale_;
+
+    const double source_scale = source.render_scale_;
+    const double source_left = clipped_left * source_scale;
+    const double source_top = clipped_top * source_scale;
+    const double source_right = clipped_right * source_scale;
+    const double source_bottom = clipped_bottom * source_scale;
+
+    const_cast<GLModernCanvas &>(source).flush();
+
+    ensure_render_target();
+    pixels_cache_dirty_ = true;
+
+    const double sw = source.width_;
+    const double sh = source.height_;
+
+    const float u0 = static_cast<float>(source_left / sw);
+    const float u1 = static_cast<float>(source_right / sw);
+    const float v0 = static_cast<float>((sh - source_top) / sh);
+    const float v1 = static_cast<float>((sh - source_bottom) / sh);
+
+    batcher_.set_blend_enable(false);
+    batcher_.set_alpha_test(false, 0.0f);
+    batcher_.set_color_mask(true, true, true, true);
+    batcher_.draw_quad(source.texture_id(),
+                       static_cast<float>(draw_x), static_cast<float>(draw_y),
+                       static_cast<float>(draw_width), static_cast<float>(draw_height),
+                       u0, v0, u1, v1,
+                       0xffffffffU, 0.0f);
+    batcher_.flush();
+    batcher_.set_blend_enable(blend_enabled_);
+    batcher_.set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
+    batcher_.set_color_mask((color_write_mask_ & 0x00ff0000U) != 0,
+                            (color_write_mask_ & 0x0000ff00U) != 0,
+                            (color_write_mask_ & 0x000000ffU) != 0,
+                            (color_write_mask_ & 0xff000000U) != 0);
+}
+
 std::uint64_t GLModernCanvas::hash() const noexcept {
     const_cast<GLModernCanvas *>(this)->flush();
     const auto px = pixels();

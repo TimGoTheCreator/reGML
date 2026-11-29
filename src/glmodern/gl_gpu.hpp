@@ -84,6 +84,7 @@ bool gl_gpu_cached_image(int width,
                         std::uint64_t key);
 
 std::uint32_t gl_gpu_pixel(int x, int y);
+std::uint32_t gl_gpu_surface_pixel(std::uint32_t surface_id, int x, int y);
 bool gl_gpu_readback(int width, int height, std::span<std::uint32_t> pixels) noexcept;
 
 void gl_gpu_box_batch_begin();

@@ -676,6 +676,8 @@ int main() {
         GLModernCanvas src_canvas(64, 64);
         canvas.draw_surface(src_canvas, 100.0, 100.0);
         canvas.draw_surface_part(src_canvas, 0.0, 0.0, 32.0, 32.0, 200.0, 200.0, 2.0, 2.0, 0xffffff, 1.0);
+        canvas.copy_surface(src_canvas, 300.0, 100.0);
+        canvas.copy_surface_part(src_canvas, 0.0, 0.0, 32.0, 32.0, 300.0, 200.0);
 
         canvas.flush();
         check(s_draw_elements_count > 0, "primitives and surfaces flushed to GPU");

@@ -170,6 +170,25 @@ int number(const Value &v) {
                         std::to_string(INT32_MIN) + " through " + std::to_string(INT32_MAX) + ")");
     return static_cast<int>(n);
 }
+std::uint32_t uint32_number(const Value &v) {
+    const auto n = value_number(v);
+    if (!std::isfinite(n))
+        throw Error(ErrorKind::vm,
+                    "integer value out of range: " + value_text(v) + " (expected finite 32-bit integer)");
+    if (n >= 0.0 && n <= static_cast<double>(UINT32_MAX))
+        return static_cast<std::uint32_t>(n);
+    if (n >= static_cast<double>(INT32_MIN) && n < 0.0)
+        return static_cast<std::uint32_t>(static_cast<std::int32_t>(n));
+    throw Error(ErrorKind::vm,
+                "integer value out of range: " + value_text(v) + " (expected " +
+                    std::to_string(INT32_MIN) + " through " + std::to_string(UINT32_MAX) + ")");
+}
+int scope_number(const Value &v) {
+    const auto n = value_number(v);
+    if (!std::isfinite(n) || n < INT32_MIN || n > INT32_MAX)
+        return -4;
+    return static_cast<int>(n);
+}
 std::filesystem::path default_save_root() {
 #if REGML_WIIU
     return wiiu_save_directory();
@@ -744,8 +763,21 @@ struct GameSession::Impl {
     };
     std::unordered_map<int, SavedRoom> saved_rooms;
     VariableStore globals, engine;
-    std::unordered_map<int, VariableStore> static_variables;
+    std::unordered_map<int, StructPtr> static_structs;
     std::unordered_set<int> static_initialized;
+    StructPtr ensure_static_struct(int code_id) {
+        auto &entry = static_structs[code_id];
+        if (!entry)
+            entry = make_struct();
+        return entry;
+    }
+    static const Value *find_struct_variable(const StructValue *structure, std::string_view name) {
+        for (const StructValue *current = structure; current; current = current->static_parent.get()) {
+            if (const auto found = current->variables.find(name); found != current->variables.end())
+                return &found->second;
+        }
+        return nullptr;
+    }
     KeyboardState held{}, pressed{}, previous_held{}, released{}, physical_held{}, cleared_until_release{};
     GamepadState gamepad{};
     double gamepad_axis_deadzone = 0.2;
@@ -913,6 +945,10 @@ struct GameSession::Impl {
     bool vertex_format_building = false, force_draw_depth = false;
     bool gpu_texture_repeat = false;
     bool gui_draw_active = false;
+    bool primitive_building = false;
+    int primitive_kind = 0;
+    std::optional<std::pair<int, int>> primitive_texture;
+    std::vector<VertexPoint> primitive_vertices;
     int next_vertex_format = 1, next_vertex_buffer = 1, active_vertex_buffer = -1, forced_depth = 0;
     std::vector<int> vertex_format_attributes;
     std::unordered_map<int, std::vector<int>> vertex_formats;
@@ -1025,7 +1061,8 @@ struct GameSession::Impl {
                   std::optional<std::uint32_t> seed,
                   const std::filesystem::path &save_directory,
                   const GamepadState &initial_gamepad = {},
-                  std::string_view start_room = {})
+                  std::string_view start_room = {},
+                  std::size_t boot_frames = 0)
         : package(load_stage("package metadata", [&] { return load_game_package(path); })),
           gmrt_project(package.is_gmrt() ? std::optional<GmrtProject>(GmrtProject::load_for_wad(path))
                                          : std::nullopt),
@@ -1189,6 +1226,16 @@ struct GameSession::Impl {
             const int startup_room = order.at(0);
             enter(startup_room);
             if (initial_room != startup_room) {
+                if (boot_frames > 0) {
+                    const KeyboardState empty_keys{};
+                    for (std::size_t f = 0; f < boot_frames; ++f) {
+                        tick(empty_keys, empty_keys);
+                        if (pending_game_change)
+                            break;
+                    }
+                    pending_room = -1;
+                    pending_game_change.reset();
+                }
                 // Deltarune creates font_map and its other localization maps
                 // during the normal title flow. A direct start skips that
                 // flow; initialize localization after startup-room setup and
@@ -2686,6 +2733,31 @@ struct GameSession::Impl {
         });
         return first_active ? first_active : (first_alive ? first_alive : first_any);
     }
+    /// Default scalar value when reading a built-in numeric instance property
+    /// from a missing or `noone` target so arithmetic on it stays numeric.
+    static Value missing_target_builtin_default(std::string_view name) {
+        if (name == "id")
+            return std::int32_t{-4};
+        if (name == "sprite_index" || name == "mask_index" || name == "path_index" || name == "timeline_index" ||
+            name == "object_index" || name == "layer" || name == "alarm")
+            return std::int32_t{-1};
+        if (name == "image_xscale" || name == "image_yscale" || name == "image_alpha" || name == "path_scale" ||
+            name == "timeline_speed")
+            return 1.0;
+        if (name == "image_blend")
+            return std::int32_t{0xffffff};
+        if (name == "gravity_direction")
+            return 270.0;
+        static constexpr std::array<std::string_view, 25> zero_builtins = {
+            "x",          "y",           "xprevious",   "yprevious",        "xstart",         "ystart",
+            "hspeed",     "vspeed",      "speed",       "direction",        "friction",       "gravity",
+            "depth",      "visible",     "solid",       "persistent",       "image_index",    "image_speed",
+            "image_angle","path_position","path_speed", "path_orientation", "path_endaction", "timeline_position",
+            "image_number"};
+        if (std::find(zero_builtins.begin(), zero_builtins.end(), name) != zero_builtins.end())
+            return 0.0;
+        return std::monostate{};
+    }
     CollisionRoute collision_event(int source, int target) {
         const auto key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(source)) << 32) |
                          static_cast<std::uint32_t>(target);
@@ -3334,6 +3406,18 @@ struct GameSession::Impl {
                     return std::int32_t{0xff0000};
                 if (name == "c_aqua")
                     return std::int32_t{0xffff00};
+                if (name == "pr_pointlist")
+                    return std::int32_t{1};
+                if (name == "pr_linelist")
+                    return std::int32_t{2};
+                if (name == "pr_linestrip")
+                    return std::int32_t{3};
+                if (name == "pr_trianglelist")
+                    return std::int32_t{4};
+                if (name == "pr_trianglestrip")
+                    return std::int32_t{5};
+                if (name == "pr_trianglefan")
+                    return std::int32_t{6};
                 if (name == "pi")
                     return 3.141592653589793;
                 if (name == "infinity")
@@ -3707,11 +3791,13 @@ struct GameSession::Impl {
                         array_index = number(pop());
                         if (array_index < 0 || array_index >= 32000 * 32000)
                             throw Error(ErrorKind::vm, "array index out of range");
-                        scope = number(pop());
+                        scope = scope_number(pop());
                         indexed_name = symbol.name + "[" + std::to_string(array_index) + "]";
                         name = indexed_name;
                     } else if (kind == 0x80)
-                        scope = number(pop());
+                        scope = scope_number(pop());
+                    else if (kind == 0xe0)
+                        scope = static_cast<int>(static_cast<std::uint16_t>(ins.word)) + 100000;
                     else if (kind != 0xa0)
                         throw Error(ErrorKind::unsupported,
                                     "unsupported variable reference kind " + std::to_string(kind));
@@ -3727,13 +3813,13 @@ struct GameSession::Impl {
                                 (*callable)->properties = make_struct();
                             explicit_struct = (*callable)->properties;
                         } else {
-                            scope = number(receiver);
+                            scope = scope_number(receiver);
                         }
                     }
                     if (!explicit_struct && !struct_self && !writing && name.starts_with("bbox_")) {
                         const auto *found = first_target_for_variable(scope, self, other);
                         if (!found)
-                            return std::monostate{};
+                            return 0.0;
                         const auto b = bounds(*found);
                         if (name == "bbox_left")
                             return std::floor(b.left);
@@ -3749,7 +3835,7 @@ struct GameSession::Impl {
                          name == "sprite_yoffset" || name == "image_number")) {
                         const auto *found = first_target_for_variable(scope, self, other);
                         if (!found)
-                            return std::monostate{};
+                            return 0.0;
                         const int id = number(found->vars.at("sprite_index"));
                         if (!assets.sprite_exists(id))
                             return 0.0;
@@ -3780,7 +3866,7 @@ struct GameSession::Impl {
                     else if (scope == -5)
                         store = &globals;
                     else if (static_store)
-                        store = &static_variables[code];
+                        store = &ensure_static_struct(code)->variables;
                     else if (scope == -7 || name.starts_with("argument"))
                         store = &locals;
                     else if (engine.contains(name) || (kind == 0xa0 && opcode == Opcode::push_builtin &&
@@ -3800,7 +3886,7 @@ struct GameSession::Impl {
                         if (!writing) {
                             auto *found = first_target_for_variable(scope, self, other);
                             if (!found)
-                                return std::monostate{};
+                                return missing_target_builtin_default(symbol.name);
                             store = &found->vars;
                         }
                     }
@@ -3954,6 +4040,13 @@ struct GameSession::Impl {
                                               static_cast<std::uint32_t>(engine.size())};
                             }
                         }
+                        if (!found_value && struct_store) {
+                            const StructValue *struct_target =
+                                explicit_struct ? explicit_struct.get() : struct_self.get();
+                            if (const auto *inherited =
+                                    find_struct_variable(struct_target->static_parent.get(), name))
+                                return *inherited;
+                        }
                         if (!found_value && (name.starts_with("u_") || name.starts_with("tex_")))
                             return std::int32_t{-1};
                         if (!found_value)
@@ -4014,14 +4107,14 @@ struct GameSession::Impl {
                             address[1] = pop_entry();
                             address[0] = pop_entry();
                             address_count = 2;
-                            if (number(address[0].first) == -9) {
+                            if (scope_number(address[0].first) == -9) {
                                 address[2] = pop_entry();
                                 address_count = 3;
                             }
                         } else if (kind == 0x80) {
                             address[0] = pop_entry();
                             address_count = 1;
-                            if (number(address[0].first) == -9) {
+                            if (scope_number(address[0].first) == -9) {
                                 address[1] = pop_entry();
                                 address_count = 2;
                             }
@@ -4179,6 +4272,10 @@ struct GameSession::Impl {
                             throw Error(ErrorKind::unsupported, "string arithmetic");
                         break;
                     }
+                    if (opcode == Opcode::cmp && (value_is_string(left) || value_is_string(right))) {
+                        push(ins.comparison() == 4);
+                        break;
+                    }
                     if (opcode == Opcode::cmp && (ins.comparison() == 3 || ins.comparison() == 4)) {
                         const auto is_numeric = [](const Value &value) {
                             return std::holds_alternative<std::int32_t>(value) ||
@@ -4298,9 +4395,18 @@ struct GameSession::Impl {
                         if (!*callable || !(*callable)->invoke)
                             throw Error(ErrorKind::vm, "CALLV received an empty callable",
                                         program.origin + pc);
-                        const auto caller = instance_for_value(receiver, self, other);
-                        result =
-                            (*callable)->invoke(args, caller ? std::optional<int>{caller->id} : std::nullopt);
+                        if (!(*callable)->bound && (*callable)->symbol_id != Instruction::no_symbol) {
+                            if (const auto *object = std::get_if<StructPtr>(&receiver))
+                                result =
+                                    invoke_function((*callable)->symbol_id, args, {}, other, *object);
+                            else
+                                result = invoke_function((*callable)->symbol_id, args,
+                                                         instance_for_value(receiver, self, other), other);
+                        } else {
+                            const auto caller = instance_for_value(receiver, self, other);
+                            result =
+                                (*callable)->invoke(args, caller ? std::optional<int>{caller->id} : std::nullopt);
+                        }
                     } else if (const auto *reference = std::get_if<FunctionReference>(&function)) {
                         if (const auto *object = std::get_if<StructPtr>(&receiver))
                             result = invoke_function(reference->symbol_id, args, {}, other, *object);
@@ -4334,7 +4440,7 @@ struct GameSession::Impl {
                     break;
                 }
                 case Opcode::push_env: {
-                    const int scope = number(pop());
+                    const int scope = scope_number(pop());
                     int target = scope;
                     StructPtr struct_target;
                     bool target_is_struct = false;
@@ -4572,8 +4678,7 @@ struct GameSession::Impl {
                 current_code = code;
             current_vm_address = e.offset().value_or(program.origin + pc);
             std::string error_text = e.what();
-            if (std::getenv("REGML_TRACE_VM_INSTRUCTION") &&
-                (error_text.find("numeric argument requires a scalar number") != std::string::npos ||
+            if ((error_text.find("numeric argument requires a scalar number") != std::string::npos ||
                  error_text.find("integer value out of range") != std::string::npos)) {
                 const auto absolute_offset = e.offset().value_or(program.origin + last_instruction_pc);
                 auto instruction_pc = last_instruction_pc;
@@ -4749,6 +4854,132 @@ struct GameSession::Impl {
             system.particles.push_back(particle);
         }
     }
+    static unsigned lerp_color(unsigned first, unsigned second, double t) {
+        const double clamped = std::clamp(t, 0.0, 1.0);
+        unsigned result = 0;
+        for (unsigned shift : {0U, 8U, 16U}) {
+            const double a = static_cast<double>((first >> shift) & 255U);
+            const double b = static_cast<double>((second >> shift) & 255U);
+            result |= static_cast<unsigned>(std::lround(a + (b - a) * clamped)) << shift;
+        }
+        return result;
+    }
+    void submit_primitive_vertices(Canvas &target_canvas,
+                                   std::span<const VertexPoint> vertices,
+                                   std::size_t begin,
+                                   std::size_t count,
+                                   int primitive,
+                                   std::optional<std::pair<int, int>> texture) {
+        auto triangle = [&](const VertexPoint &a, const VertexPoint &b, const VertexPoint &c) {
+            const auto point_a = assets.transform_point(a.x, a.y);
+            const auto point_b = assets.transform_point(b.x, b.y);
+            const auto point_c = assets.transform_point(c.x, c.y);
+            if (target_canvas.gpu_target()) {
+                const auto channel = [&](unsigned shift) {
+                    return (((a.color >> shift) & 255U) + ((b.color >> shift) & 255U) +
+                            ((c.color >> shift) & 255U)) /
+                           3U;
+                };
+                const unsigned tint = channel(0) | (channel(8) << 8) | (channel(16) << 16);
+                target_canvas.color(tint);
+                target_canvas.alpha((a.alpha + b.alpha + c.alpha) / 3.0);
+                target_canvas.triangle(point_a[0], point_a[1], point_b[0], point_b[1], point_c[0],
+                                       point_c[1], false);
+                target_canvas.color(draw_color);
+                target_canvas.alpha(draw_alpha);
+                return;
+            }
+            const double scale = target_canvas.render_scale();
+            const double ax = point_a[0] * scale, ay = point_a[1] * scale;
+            const double bx = point_b[0] * scale, by = point_b[1] * scale;
+            const double cx = point_c[0] * scale, cy = point_c[1] * scale;
+            const double area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+            if (std::fabs(area) < 1e-12)
+                return;
+            const int left =
+                static_cast<int>(std::clamp(std::floor(std::min({ax, bx, cx})), 0.0,
+                                            static_cast<double>(target_canvas.width())));
+            const int right =
+                static_cast<int>(std::clamp(std::ceil(std::max({ax, bx, cx})), 0.0,
+                                            static_cast<double>(target_canvas.width())));
+            const int top =
+                static_cast<int>(std::clamp(std::floor(std::min({ay, by, cy})), 0.0,
+                                            static_cast<double>(target_canvas.height())));
+            const int bottom =
+                static_cast<int>(std::clamp(std::ceil(std::max({ay, by, cy})), 0.0,
+                                            static_cast<double>(target_canvas.height())));
+            std::array<double, 8> uvs{};
+            if (texture)
+                uvs = assets.sprite_uvs(texture->first, texture->second);
+            for (int py = top; py < bottom; ++py)
+                for (int px = left; px < right; ++px) {
+                    const double x = px + 0.5, y = py + 0.5;
+                    const double wa = ((bx - x) * (cy - y) - (by - y) * (cx - x)) / area;
+                    const double wb = ((cx - x) * (ay - y) - (cy - y) * (ax - x)) / area;
+                    const double wc = 1.0 - wa - wb;
+                    if (wa < 0 || wb < 0 || wc < 0)
+                        continue;
+                    const auto channel = [&](unsigned shift) {
+                        return static_cast<unsigned>(
+                            std::clamp(std::lround(wa * ((a.color >> shift) & 255U) +
+                                                   wb * ((b.color >> shift) & 255U) +
+                                                   wc * ((c.color >> shift) & 255U)),
+                                       0L, 255L));
+                    };
+                    const unsigned tint = channel(0) | (channel(8) << 8) | (channel(16) << 16);
+                    const double alpha =
+                        std::clamp(wa * a.alpha + wb * b.alpha + wc * c.alpha, 0.0, 1.0);
+                    std::uint32_t sample = 0xffffffffU;
+                    if (texture) {
+                        const double u = wa * a.u + wb * b.u + wc * c.u;
+                        const double v = wa * a.v + wb * b.v + wc * c.v;
+                        const double tw = uvs[2] - uvs[0], th = uvs[3] - uvs[1];
+                        const double local_u =
+                            tw != 0 ? (uvs[4] + (u - uvs[0]) / tw *
+                                                    (assets.sprite(texture->first).width * uvs[6])) /
+                                          assets.sprite(texture->first).width
+                                    : 0;
+                        const double local_v =
+                            th != 0 ? (uvs[5] + (v - uvs[1]) / th *
+                                                    (assets.sprite(texture->first).height * uvs[7])) /
+                                          assets.sprite(texture->first).height
+                                    : 0;
+                        sample = assets.sample_sprite(texture->first, texture->second, local_u,
+                                                      local_v, false);
+                    }
+                    target_canvas.rgba_pixel(px, py, sample, tint, alpha);
+                }
+        };
+        if (primitive == 1) {
+            for (std::size_t index = begin; index < begin + count; ++index) {
+                target_canvas.color(vertices[index].color);
+                target_canvas.alpha(vertices[index].alpha);
+                assets.rectangle(target_canvas, vertices[index].x, vertices[index].y,
+                                 vertices[index].x + 1, vertices[index].y + 1, false);
+            }
+            target_canvas.color(draw_color);
+            target_canvas.alpha(draw_alpha);
+        } else if (primitive == 2 || primitive == 3) {
+            const std::size_t stride = primitive == 2 ? 2 : 1;
+            for (std::size_t index = begin; index + 1 < begin + count; index += stride) {
+                target_canvas.color(vertices[index].color);
+                target_canvas.alpha(vertices[index].alpha);
+                assets.draw_line(target_canvas, vertices[index].x, vertices[index].y,
+                                 vertices[index + 1].x, vertices[index + 1].y);
+            }
+            target_canvas.color(draw_color);
+            target_canvas.alpha(draw_alpha);
+        } else if (primitive == 4) {
+            for (std::size_t index = begin; index + 2 < begin + count; index += 3)
+                triangle(vertices[index], vertices[index + 1], vertices[index + 2]);
+        } else if (primitive == 5) {
+            for (std::size_t index = begin; index + 2 < begin + count; ++index)
+                triangle(vertices[index], vertices[index + 1], vertices[index + 2]);
+        } else if (primitive == 6 && count > 2) {
+            for (std::size_t index = begin + 1; index + 1 < begin + count; ++index)
+                triangle(vertices[begin], vertices[index], vertices[index + 1]);
+        }
+    }
     Value call(std::string_view name,
                std::span<const Value> args,
                InstancePtr self,
@@ -4858,7 +5089,9 @@ struct GameSession::Impl {
                                     << ";render_scale=" << target->render_scale()
                                     << ";pixel_shader=" << target->pixel_shader_active();
                             slowest_details = details.str();
-                        } else if (name == "draw_text_ext_transformed") {
+                        } else if (name == "draw_text_ext_transformed" ||
+                                   name == "draw_text_ext_transformed_color" ||
+                                   name == "draw_text_ext_transformed_colour") {
                             const auto scalar = [&](std::size_t index) {
                                 if (index >= arguments.size())
                                     return 0.0;
@@ -5399,16 +5632,29 @@ struct GameSession::Impl {
                     throw Error(ErrorKind::unsupported, "method requires a function or callable value");
                 InstancePtr target;
                 StructPtr target_struct;
+                bool bound = false;
                 if (const auto *value = std::get_if<StructPtr>(&args[0])) {
                     target_struct = *value;
-                } else if (struct_self && std::holds_alternative<std::int32_t>(args[0]) &&
-                           std::get<std::int32_t>(args[0]) == -1)
-                    target_struct = struct_self;
-                else if (!std::holds_alternative<std::monostate>(args[0]))
+                    bound = static_cast<bool>(target_struct);
+                } else if (std::holds_alternative<std::int32_t>(args[0])) {
+                    const std::int32_t scope_target = std::get<std::int32_t>(args[0]);
+                    if (scope_target == -16 || scope_target == -4) {
+                        bound = false;
+                    } else if (struct_self && scope_target == -1) {
+                        target_struct = struct_self;
+                        bound = true;
+                    } else {
+                        target = instance_for_value(args[0], self, other);
+                        bound = static_cast<bool>(target);
+                    }
+                } else if (!std::holds_alternative<std::monostate>(args[0])) {
                     target = instance_for_value(args[0], self, other);
+                    bound = static_cast<bool>(target);
+                }
                 auto callable = make_callable();
                 callable->symbol_id = symbol_id;
                 callable->bound_struct = target_struct;
+                callable->bound = bound;
                 if (symbol_id != Instruction::no_symbol)
                     callable->invoke = [this, symbol_id, target, target_struct](
                                            std::span<const Value> call_args, std::optional<int> other_id) {
@@ -5447,6 +5693,7 @@ struct GameSession::Impl {
 #if REGML_WIIU
                     wiiu_load_trace(std::string("new-object.execute-code=") + std::to_string(code->second));
 #endif
+                    object->static_parent = ensure_static_struct(code->second);
                     execute(code->second, {}, args.subspan(1), other, object);
                 } else if (const auto script = heterogeneous_find(script_names, constructor_name);
                            script != script_names.end()) {
@@ -5454,6 +5701,7 @@ struct GameSession::Impl {
                     wiiu_load_trace(std::string("new-object.execute-script=") +
                                     std::to_string(script->second));
 #endif
+                    object->static_parent = ensure_static_struct(script->second);
                     execute(script->second, {}, args.subspan(1), other, object);
                 } else {
 #if REGML_WIIU
@@ -5496,6 +5744,9 @@ struct GameSession::Impl {
                 if (const auto *callable = std::get_if<CallablePtr>(&args[0])) {
                     if (!*callable || !(*callable)->invoke)
                         throw Error(ErrorKind::vm, "script_execute received an empty callable");
+                    if (!(*callable)->bound && (*callable)->symbol_id != Instruction::no_symbol)
+                        return invoke_function((*callable)->symbol_id, args.subspan(1), self, other,
+                                               struct_self);
                     return (*callable)->invoke(args.subspan(1),
                                                self ? std::optional<int>{self->id} : std::nullopt);
                 }
@@ -6025,9 +6276,7 @@ struct GameSession::Impl {
                         if (found != instance->second->vars.end())
                             value = &found->second;
                     } else {
-                        const auto found = (*structure)->variables.find(key);
-                        if (found != (*structure)->variables.end())
-                            value = &found->second;
+                        value = find_struct_variable(structure->get(), key);
                     }
                 } else if (const auto *callable = std::get_if<CallablePtr>(&args[0]);
                            callable && *callable && (*callable)->properties) {
@@ -6254,6 +6503,9 @@ struct GameSession::Impl {
                         if (function)
                             result =
                                 invoke_function(function->symbol_id, compare_args, self, other, struct_self);
+                        else if (!(*callable)->bound && (*callable)->symbol_id != Instruction::no_symbol)
+                            result = invoke_function((*callable)->symbol_id, compare_args, self, other,
+                                                     struct_self);
                         else if ((*callable)->invoke)
                             result = (*callable)->invoke(compare_args,
                                                          self ? std::optional<int>{self->id} : std::nullopt);
@@ -7379,7 +7631,7 @@ struct GameSession::Impl {
                 capture.width = static_cast<int>(n(0));
                 capture.height = static_cast<int>(n(1));
                 if (args.size() > 2) {
-                    const auto color = static_cast<unsigned>(number(args[2]));
+                    const auto color = static_cast<unsigned>(uint32_number(args[2]));
                     capture.clear_rgb = ((color & 255) << 16) | (color & 0xff00) | ((color >> 16) & 255);
                 }
                 const int id = next_gif_id++;
@@ -8444,7 +8696,15 @@ struct GameSession::Impl {
                     });
                 return std::monostate{};
             }
-            if (name == "layer_background_get_id" || name == "layer_background_get_sprite" ||
+            if (name == "layer_background_get_id") {
+                if (const auto *layer = find_layer(layer_id_argument(0)))
+                    return std::int32_t{layer->backgrounds.empty() ? -1 : layer->backgrounds.front().id};
+                if (!value_is_string(args[0]))
+                    if (const auto background = find_layer_background(static_cast<int>(n(0))); background.second)
+                        return std::int32_t{background.second->id};
+                return std::int32_t{-1};
+            }
+            if (name == "layer_background_get_sprite" ||
                 name == "layer_background_get_index" || name == "layer_background_get_blend" ||
                 name == "layer_background_get_alpha" || name == "layer_background_get_htiled" ||
                 name == "layer_background_get_vtiled" || name == "layer_background_get_stretch" ||
@@ -8452,12 +8712,8 @@ struct GameSession::Impl {
                 name == "layer_background_get_visible" || name == "layer_background_get_speed") {
                 const auto background = find_layer_background(static_cast<int>(n(0)));
                 if (!background.second)
-                    return name == "layer_background_get_id" || name == "layer_background_get_sprite"
-                               ? Value{std::int32_t{-1}}
-                               : Value{0.0};
+                    return name == "layer_background_get_sprite" ? Value{std::int32_t{-1}} : Value{0.0};
                 const auto &value = *background.second;
-                if (name == "layer_background_get_id")
-                    return std::int32_t{value.id};
                 if (name == "layer_background_get_sprite")
                     return std::int32_t{value.sprite};
                 if (name == "layer_background_get_index")
@@ -8704,7 +8960,7 @@ struct GameSession::Impl {
                     throw Error(ErrorKind::vm,
                                 "draw_tile requires a tileset, tile data, frame, and position");
                 const int tileset = number(args[0]);
-                const auto tile_data = static_cast<std::uint32_t>(number(args[1]));
+                const auto tile_data = uint32_number(args[1]);
                 const auto tile_index = tile_data & 0x7ffffU;
                 if (tile_index == 0)
                     return std::int32_t{0};
@@ -8787,7 +9043,7 @@ struct GameSession::Impl {
                     return tile.element_id == layer->tile_element_id && tile.cell_x == cell_x &&
                            tile.cell_y == cell_y;
                 });
-                const auto data = static_cast<std::uint32_t>(number(args[1]));
+                const auto data = uint32_number(args[1]);
                 const auto index = data & 0x7ffffU;
                 if (index == 0) {
                     if (existing != tiles.end())
@@ -9664,15 +9920,36 @@ struct GameSession::Impl {
                                  static_cast<unsigned>(n(6)), draw_alpha, halign, valign, n(3), n(4), n(5));
                 return std::monostate{};
             }
-            if (name == "draw_text_ext" || name == "draw_text_ext_transformed") {
+            if (name == "draw_text_ext" || name == "draw_text_ext_color" || name == "draw_text_ext_colour" ||
+                name == "draw_text_ext_transformed" || name == "draw_text_ext_transformed_color" ||
+                name == "draw_text_ext_transformed_colour") {
                 std::string storage;
                 const auto value = text_view(2, storage);
-                const bool transformed = name == "draw_text_ext_transformed";
+                const bool transformed = name == "draw_text_ext_transformed" ||
+                                         name == "draw_text_ext_transformed_color" ||
+                                         name == "draw_text_ext_transformed_colour";
+                const bool colored = name == "draw_text_ext_color" || name == "draw_text_ext_colour" ||
+                                     name == "draw_text_ext_transformed_color" ||
+                                     name == "draw_text_ext_transformed_colour";
                 const double line_height = n(3) < 0 ? assets.text_height(draw_font) : n(3);
                 const double max_width = n(4);
                 const double sx = transformed ? n(5) : 1;
                 const double sy = transformed ? n(6) : 1;
                 const double angle = transformed ? n(7) : 0;
+                unsigned color = draw_color;
+                double alpha = draw_alpha;
+                if (colored) {
+                    const std::size_t color_index = transformed ? 8U : 5U;
+                    std::array<unsigned, 3> channels{};
+                    for (std::size_t i = 0; i < 4; ++i) {
+                        const unsigned c = static_cast<unsigned>(n(color_index + i));
+                        channels[0] += (c >> 16) & 255U;
+                        channels[1] += (c >> 8) & 255U;
+                        channels[2] += c & 255U;
+                    }
+                    color = ((channels[0] / 4U) << 16) | ((channels[1] / 4U) << 8) | (channels[2] / 4U);
+                    alpha = n(color_index + 4U);
+                }
                 const double radians = angle * 3.14159265358979323846 / 180.0;
                 const double cs = angle == 0 ? 1 : std::cos(radians);
                 const double sn = angle == 0 ? 0 : std::sin(radians);
@@ -9684,7 +9961,7 @@ struct GameSession::Impl {
                     const double x = n(0) + (transformed ? line_offset * sy * sn : 0);
                     const double y = n(1) + (transformed ? line_offset * sy * cs : line_offset);
                     assets.draw_text(current_canvas(), draw_font, x, y,
-                                     value.substr(line_start, line_end - line_start), draw_color, draw_alpha,
+                                     value.substr(line_start, line_end - line_start), color, alpha,
                                      halign, valign, sx, sy, angle);
                     line_start = line_end;
                     line_width = 0;
@@ -9904,6 +10181,29 @@ struct GameSession::Impl {
                 const auto &surface = surfaces.at(id);
                 return std::int32_t{name == "surface_get_width" ? surface.width() : surface.height()};
             }
+            if (name == "surface_getpixel" || name == "surface_getpixel_ext") {
+                const int raw_id = static_cast<int>(n(0));
+                const int id = (raw_id == 0 && app_surface_id != 0) ? app_surface_id : raw_id;
+                const Canvas *surface = nullptr;
+                if (id == 0)
+                    surface = &this->canvas;
+                else if (const auto found = surfaces.find(id); found != surfaces.end())
+                    surface = &found->second;
+                if (!surface || surface->width() <= 0 || surface->height() <= 0)
+                    return std::int32_t{0};
+                const int x = static_cast<int>(std::floor(n(1)));
+                const int y = static_cast<int>(std::floor(n(2)));
+                if (x < 0 || y < 0 || x >= surface->logical_width() || y >= surface->logical_height())
+                    return std::int32_t{0};
+                const int px = std::clamp(static_cast<int>(x * surface->render_scale()), 0, surface->width() - 1);
+                const int py = std::clamp(static_cast<int>(y * surface->render_scale()), 0, surface->height() - 1);
+                const std::uint32_t pixel = surface->pixel(px, py);
+                const std::uint32_t bgr =
+                    ((pixel >> 16) & 0xffU) | (pixel & 0xff00U) | ((pixel & 0xffU) << 16);
+                if (name == "surface_getpixel")
+                    return std::int32_t{static_cast<std::int32_t>(bgr)};
+                return std::int32_t{static_cast<std::int32_t>((pixel & 0xff000000U) | bgr)};
+            }
             if (name == "surface_set_target") {
                 const int raw_id = static_cast<int>(n(0));
                 const int id = (raw_id == 0 && app_surface_id != 0) ? app_surface_id : raw_id;
@@ -10031,6 +10331,31 @@ struct GameSession::Impl {
                     draw_tiles(*source_ptr);
                 return std::monostate{};
             }
+            if (name == "surface_copy" || name == "surface_copy_part") {
+                const bool is_part = name == "surface_copy_part";
+                const int raw_dst = static_cast<int>(n(0));
+                const int dst_id = (raw_dst == 0 && app_surface_id != 0) ? app_surface_id : raw_dst;
+                const int raw_src = static_cast<int>(n(3));
+                const int src_id = (raw_src == 0 && app_surface_id != 0) ? app_surface_id : raw_src;
+                auto resolve_canvas = [&](int id) -> Canvas * {
+                    if (id == 0)
+                        return &this->canvas;
+                    if (const auto found = surfaces.find(id); found != surfaces.end())
+                        return &found->second;
+                    return nullptr;
+                };
+                Canvas *dst = resolve_canvas(dst_id);
+                const Canvas *src = resolve_canvas(src_id);
+                if (!dst || !src)
+                    return std::monostate{};
+                bind_gx2_target(*dst);
+                if (is_part)
+                    dst->copy_surface_part(*src, n(4), n(5), n(6), n(7), n(1), n(2));
+                else
+                    dst->copy_surface(*src, n(1), n(2));
+                bind_gx2_target(current_canvas());
+                return std::monostate{};
+            }
             if (name == "string_width")
                 return assets.text_width(draw_font, text(0));
             if (name == "string_height")
@@ -10122,6 +10447,95 @@ struct GameSession::Impl {
                 assets.rectangle(current_canvas(), n(0), n(1), n(2), n(3), n(8) != 0);
                 return std::monostate{};
             }
+            if (name == "draw_healthbar") {
+                const double left = std::min(n(0), n(2));
+                const double top = std::min(n(1), n(3));
+                const double right = std::max(n(0), n(2));
+                const double bottom = std::max(n(1), n(3));
+                const double fraction = std::clamp(n(4), 0.0, 100.0) / 100.0;
+                const unsigned back_color = static_cast<unsigned>(n(5));
+                const unsigned min_color = static_cast<unsigned>(n(6));
+                const unsigned max_color = static_cast<unsigned>(n(7));
+                const int direction = static_cast<int>(n(8));
+                const bool show_back = n(9) != 0;
+                const bool show_border = n(10) != 0;
+                if (show_back) {
+                    current_canvas().color(back_color);
+                    assets.rectangle(current_canvas(), left, top, right, bottom, false);
+                }
+                if (fraction > 0.0) {
+                    const double width = right - left;
+                    const double height = bottom - top;
+                    double bar_left = left, bar_top = top, bar_right = right, bar_bottom = bottom;
+                    if (direction == 0)
+                        bar_right = left + width * fraction;
+                    else if (direction == 1)
+                        bar_left = right - width * fraction;
+                    else if (direction == 2)
+                        bar_bottom = top + height * fraction;
+                    else if (direction == 3)
+                        bar_top = bottom - height * fraction;
+                    current_canvas().color(lerp_color(min_color, max_color, fraction));
+                    assets.rectangle(current_canvas(), bar_left, bar_top, bar_right, bar_bottom, false);
+                }
+                if (show_border) {
+                    current_canvas().color(0);
+                    assets.rectangle(current_canvas(), left, top, right, bottom, true);
+                }
+                current_canvas().color(draw_color);
+                return std::monostate{};
+            }
+            if (name == "draw_primitive_begin" || name == "draw_primitive_begin_texture") {
+                primitive_building = true;
+                primitive_kind = static_cast<int>(n(0));
+                primitive_texture.reset();
+                if (name == "draw_primitive_begin_texture") {
+                    if (const auto found = sprite_textures.find(static_cast<int>(n(1)));
+                        found != sprite_textures.end())
+                        primitive_texture = found->second;
+                }
+                primitive_vertices.clear();
+                return std::monostate{};
+            }
+            if (name == "draw_vertex" || name == "draw_vertex_color" || name == "draw_vertex_colour" ||
+                name == "draw_vertex_texture" || name == "draw_vertex_texture_color" ||
+                name == "draw_vertex_texture_colour") {
+                if (primitive_building) {
+                    const bool textured = name == "draw_vertex_texture" ||
+                                          name == "draw_vertex_texture_color" ||
+                                          name == "draw_vertex_texture_colour";
+                    const bool colored = name == "draw_vertex_color" || name == "draw_vertex_colour" ||
+                                         name == "draw_vertex_texture_color" ||
+                                         name == "draw_vertex_texture_colour";
+                    VertexPoint vertex;
+                    vertex.x = n(0);
+                    vertex.y = n(1);
+                    if (textured) {
+                        vertex.u = n(2);
+                        vertex.v = n(3);
+                    }
+                    if (colored) {
+                        const std::size_t color_index = textured ? 4U : 2U;
+                        vertex.color = static_cast<unsigned>(n(color_index));
+                        vertex.alpha = n(color_index + 1U);
+                    } else {
+                        vertex.color = draw_color;
+                        vertex.alpha = draw_alpha;
+                    }
+                    primitive_vertices.push_back(vertex);
+                }
+                return std::monostate{};
+            }
+            if (name == "draw_primitive_end") {
+                if (!primitive_building)
+                    return std::monostate{};
+                primitive_building = false;
+                submit_primitive_vertices(current_canvas(), primitive_vertices, 0,
+                                          primitive_vertices.size(), primitive_kind, primitive_texture);
+                primitive_vertices.clear();
+                primitive_texture.reset();
+                return std::monostate{};
+            }
             if (name == "draw_point" || name == "draw_point_color" || name == "draw_point_colour") {
                 if (name != "draw_point") {
                     draw_color = average_color_arguments(2, 2);
@@ -10148,25 +10562,17 @@ struct GameSession::Impl {
                 if (path_id < 0 || static_cast<std::size_t>(path_id) >= paths.size())
                     throw Error(ErrorKind::vm, "path ID out of range");
                 const auto &path = paths[static_cast<std::size_t>(path_id)];
-                if (path.points.size() < 2 || path.length <= 0)
+                if (!path.valid || path.points.size() < 2 || path.length <= 0)
                     return std::monostate{};
                 const double x = n(1), y = n(2);
-                const double end = std::clamp(n(3), 0.0, 1.0);
-                const bool reverse = n(4) != 0;
-                double remaining = path.length * end;
-                const std::size_t segment_count = path.points.size() - 1;
-                for (std::size_t step = 0; step < segment_count && remaining > 0; ++step) {
-                    const std::size_t first = reverse ? segment_count - step : step;
-                    const std::size_t second = reverse ? first - 1 : first + 1;
-                    const auto &a = path.points[first];
-                    const auto &b = path.points[second];
-                    const double length = std::hypot(b.x - a.x, b.y - a.y);
-                    if (length <= 0)
-                        continue;
-                    const double fraction = std::min(1.0, remaining / length);
-                    assets.draw_line(current_canvas(), x + a.x, y + a.y, x + a.x + (b.x - a.x) * fraction,
-                                     y + a.y + (b.y - a.y) * fraction);
-                    remaining -= length;
+                const bool absolute = n(3) != 0;
+                const double offset_x = absolute ? 0.0 : x - path.points[0].x;
+                const double offset_y = absolute ? 0.0 : y - path.points[0].y;
+                for (std::size_t step = 0; step + 1 < path.points.size(); ++step) {
+                    const auto &a = path.points[step];
+                    const auto &b = path.points[step + 1];
+                    assets.draw_line(current_canvas(), offset_x + a.x, offset_y + a.y, offset_x + b.x,
+                                     offset_y + b.y);
                 }
                 return std::monostate{};
             }
@@ -11133,14 +11539,8 @@ struct GameSession::Impl {
                 return std::int32_t{static_cast<int>((channel(b) << 16) | (channel(g) << 8) | channel(r))};
             }
             if (name == "merge_color" || name == "merge_colour") {
-                const auto first = static_cast<unsigned>(n(0)), second = static_cast<unsigned>(n(1));
-                const double t = std::clamp(n(2), 0.0, 1.0);
-                unsigned result = 0;
-                for (unsigned shift : {0U, 8U, 16U}) {
-                    const double a = static_cast<double>((first >> shift) & 255), b = (second >> shift) & 255;
-                    result |= static_cast<unsigned>(std::lround(a + (b - a) * t)) << shift;
-                }
-                return std::int32_t{static_cast<int>(result)};
+                return std::int32_t{static_cast<int>(
+                    lerp_color(static_cast<unsigned>(n(0)), static_cast<unsigned>(n(1)), n(2)))};
             }
             if (name == "color_get_red" || name == "colour_get_red" || name == "color_get_green" ||
                 name == "colour_get_green" || name == "color_get_blue" || name == "colour_get_blue") {
@@ -12042,115 +12442,7 @@ struct GameSession::Impl {
                         found != sprite_textures.end())
                         texture = found->second;
                 }
-                auto triangle = [&](const VertexPoint &a, const VertexPoint &b, const VertexPoint &c) {
-                    const auto point_a = assets.transform_point(a.x, a.y);
-                    const auto point_b = assets.transform_point(b.x, b.y);
-                    const auto point_c = assets.transform_point(c.x, c.y);
-                    if (current_canvas().gpu_target()) {
-                        const auto channel = [&](unsigned shift) {
-                            return (((a.color >> shift) & 255U) + ((b.color >> shift) & 255U) +
-                                    ((c.color >> shift) & 255U)) /
-                                   3U;
-                        };
-                        const unsigned tint = channel(0) | (channel(8) << 8) | (channel(16) << 16);
-                        current_canvas().color(tint);
-                        current_canvas().alpha((a.alpha + b.alpha + c.alpha) / 3.0);
-                        current_canvas().triangle(point_a[0], point_a[1], point_b[0], point_b[1], point_c[0],
-                                                  point_c[1], false);
-                        current_canvas().color(draw_color);
-                        current_canvas().alpha(draw_alpha);
-                        return;
-                    }
-                    const double scale = current_canvas().render_scale();
-                    const double ax = point_a[0] * scale, ay = point_a[1] * scale;
-                    const double bx = point_b[0] * scale, by = point_b[1] * scale;
-                    const double cx = point_c[0] * scale, cy = point_c[1] * scale;
-                    const double area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-                    if (std::fabs(area) < 1e-12)
-                        return;
-                    const int left =
-                        static_cast<int>(std::clamp(std::floor(std::min({ax, bx, cx})), 0.0,
-                                                    static_cast<double>(current_canvas().width())));
-                    const int right =
-                        static_cast<int>(std::clamp(std::ceil(std::max({ax, bx, cx})), 0.0,
-                                                    static_cast<double>(current_canvas().width())));
-                    const int top =
-                        static_cast<int>(std::clamp(std::floor(std::min({ay, by, cy})), 0.0,
-                                                    static_cast<double>(current_canvas().height())));
-                    const int bottom =
-                        static_cast<int>(std::clamp(std::ceil(std::max({ay, by, cy})), 0.0,
-                                                    static_cast<double>(current_canvas().height())));
-                    std::array<double, 8> uvs{};
-                    if (texture)
-                        uvs = assets.sprite_uvs(texture->first, texture->second);
-                    for (int py = top; py < bottom; ++py)
-                        for (int px = left; px < right; ++px) {
-                            const double x = px + 0.5, y = py + 0.5;
-                            const double wa = ((bx - x) * (cy - y) - (by - y) * (cx - x)) / area;
-                            const double wb = ((cx - x) * (ay - y) - (cy - y) * (ax - x)) / area;
-                            const double wc = 1.0 - wa - wb;
-                            if (wa < 0 || wb < 0 || wc < 0)
-                                continue;
-                            const auto channel = [&](unsigned shift) {
-                                return static_cast<unsigned>(
-                                    std::clamp(std::lround(wa * ((a.color >> shift) & 255U) +
-                                                           wb * ((b.color >> shift) & 255U) +
-                                                           wc * ((c.color >> shift) & 255U)),
-                                               0L, 255L));
-                            };
-                            const unsigned tint = channel(0) | (channel(8) << 8) | (channel(16) << 16);
-                            const double alpha =
-                                std::clamp(wa * a.alpha + wb * b.alpha + wc * c.alpha, 0.0, 1.0);
-                            std::uint32_t sample = 0xffffffffU;
-                            if (texture) {
-                                const double u = wa * a.u + wb * b.u + wc * c.u;
-                                const double v = wa * a.v + wb * b.v + wc * c.v;
-                                const double tw = uvs[2] - uvs[0], th = uvs[3] - uvs[1];
-                                const double local_u =
-                                    tw != 0 ? (uvs[4] + (u - uvs[0]) / tw *
-                                                            (assets.sprite(texture->first).width * uvs[6])) /
-                                                  assets.sprite(texture->first).width
-                                            : 0;
-                                const double local_v =
-                                    th != 0 ? (uvs[5] + (v - uvs[1]) / th *
-                                                            (assets.sprite(texture->first).height * uvs[7])) /
-                                                  assets.sprite(texture->first).height
-                                            : 0;
-                                sample = assets.sample_sprite(texture->first, texture->second, local_u,
-                                                              local_v, false);
-                            }
-                            current_canvas().rgba_pixel(px, py, sample, tint, alpha);
-                        }
-                };
-                if (primitive == 1) {
-                    for (std::size_t index = begin; index < begin + count; ++index) {
-                        current_canvas().color(vertices[index].color);
-                        current_canvas().alpha(vertices[index].alpha);
-                        assets.rectangle(current_canvas(), vertices[index].x, vertices[index].y,
-                                         vertices[index].x + 1, vertices[index].y + 1, false);
-                    }
-                    current_canvas().color(draw_color);
-                    current_canvas().alpha(draw_alpha);
-                } else if (primitive == 2 || primitive == 3) {
-                    const std::size_t stride = primitive == 2 ? 2 : 1;
-                    for (std::size_t index = begin; index + 1 < begin + count; index += stride) {
-                        current_canvas().color(vertices[index].color);
-                        current_canvas().alpha(vertices[index].alpha);
-                        assets.draw_line(current_canvas(), vertices[index].x, vertices[index].y,
-                                         vertices[index + 1].x, vertices[index + 1].y);
-                    }
-                    current_canvas().color(draw_color);
-                    current_canvas().alpha(draw_alpha);
-                } else if (primitive == 4) {
-                    for (std::size_t index = begin; index + 2 < begin + count; index += 3)
-                        triangle(vertices[index], vertices[index + 1], vertices[index + 2]);
-                } else if (primitive == 5) {
-                    for (std::size_t index = begin; index + 2 < begin + count; ++index)
-                        triangle(vertices[index], vertices[index + 1], vertices[index + 2]);
-                } else if (primitive == 6 && count > 2) {
-                    for (std::size_t index = begin + 1; index + 1 < begin + count; ++index)
-                        triangle(vertices[begin], vertices[index], vertices[index + 1]);
-                }
+                submit_primitive_vertices(current_canvas(), vertices, begin, count, primitive, texture);
                 return std::monostate{};
             }
             return std::nullopt;
@@ -13338,7 +13630,7 @@ struct GameSession::Impl {
                                                value_number(i->vars.at("image_xscale")),
                                                value_number(i->vars.at("image_yscale")),
                                                value_number(i->vars.at("image_angle")),
-                                               static_cast<unsigned>(number(i->vars.at("image_blend"))),
+                                               static_cast<unsigned>(uint32_number(i->vars.at("image_blend"))),
                                                value_number(i->vars.at("image_alpha")));
                     }
                     const int animated_object = i->object,
@@ -13550,8 +13842,9 @@ GameSession::GameSession(const std::filesystem::path &path,
                          std::optional<std::uint32_t> seed,
                          const std::filesystem::path &save_directory,
                          const GamepadState &gamepad,
-                         std::string_view start_room)
-    : impl_(std::make_unique<Impl>(path, seed, save_directory, gamepad, start_room)) {}
+                         std::string_view start_room,
+                         std::size_t boot_frames)
+    : impl_(std::make_unique<Impl>(path, seed, save_directory, gamepad, start_room, boot_frames)) {}
 GameSession::~GameSession() = default;
 void GameSession::set_gamepad_state(const GamepadState &state) {
     impl_->gamepad = state;

@@ -104,6 +104,7 @@ struct CallableValue {
     std::uint32_t symbol_id = Instruction::no_symbol;
     StructPtr bound_struct;
     StructPtr properties;
+    bool bound = false;
 };
 inline CallablePtr::CallablePtr(const CallablePtr &other) noexcept : value_(other.value_) {
     if (value_)
@@ -295,6 +296,7 @@ class VariableStore : public std::unordered_map<std::string_view, Value, Variabl
 struct StructValue {
     std::size_t references = 1;
     VariableStore variables;
+    StructPtr static_parent;
 };
 inline StructPtr::StructPtr(const StructPtr &other) noexcept : value_(other.value_) {
     if (value_)

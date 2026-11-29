@@ -60,7 +60,8 @@ class GameSession {
                          std::optional<std::uint32_t> seed = {},
                          const std::filesystem::path &save_directory = {},
                          const GamepadState &gamepad = {},
-                         std::string_view start_room = {});
+                         std::string_view start_room = {},
+                         std::size_t boot_frames = 0);
     ~GameSession();
     void tick(const KeyboardState &held, const KeyboardState &pressed);
     void set_gamepad_state(const GamepadState &state);

@@ -81,6 +81,14 @@ class Canvas {
                            double sy,
                            std::uint32_t tint,
                            double opacity);
+    void copy_surface(const Canvas &source, double x, double y);
+    void copy_surface_part(const Canvas &source,
+                           double left,
+                           double top,
+                           double width,
+                           double height,
+                           double x,
+                           double y);
     void blit_rgba(std::span<const std::uint32_t> source,
                    int source_width,
                    int source_x,

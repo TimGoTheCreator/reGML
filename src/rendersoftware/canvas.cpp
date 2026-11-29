@@ -860,7 +860,7 @@ std::uint32_t Canvas::pixel(int x, int y) const {
         return ps2_gpu_pixel(x, y);
 #elif REGML_GLMODERN
     if (gpu_)
-        return glmodern::gl_gpu_pixel(x, y);
+        return glmodern::gl_gpu_surface_pixel(gpu_surface_id(), x, y);
 #elif REGML_GX2
     if (gpu_)
         return gx2::gx2_gpu_pixel(x, y);
@@ -2010,6 +2010,232 @@ void Canvas::draw_surface_part(const Canvas &source,
             const auto rgba =
                 source_pixels[static_cast<std::size_t>(source_pixel_y) * source.width_ + source_pixel_x];
             rgba_pixel_tinted(destination_x, destination_y, rgba, rgb, opacity);
+        }
+    }
+}
+
+void Canvas::copy_surface(const Canvas &source, double x, double y) {
+    copy_surface_part(source, 0.0, 0.0, source.logical_width_, source.logical_height_, x, y);
+}
+
+void Canvas::copy_surface_part(const Canvas &source,
+                               double left,
+                               double top,
+                               double width,
+                               double height,
+                               double x,
+                               double y) {
+    finite(left);
+    finite(top);
+    finite(width);
+    finite(height);
+    finite(x);
+    finite(y);
+    if (width <= 0 || height <= 0 || source.width_ <= 0 || source.height_ <= 0 || width_ <= 0 || height_ <= 0)
+        return;
+
+    const double clipped_left = std::max(0.0, left);
+    const double clipped_top = std::max(0.0, top);
+    const double clipped_right = std::min(static_cast<double>(source.logical_width_), left + width);
+    const double clipped_bottom = std::min(static_cast<double>(source.logical_height_), top + height);
+    if (clipped_right <= clipped_left || clipped_bottom <= clipped_top)
+        return;
+
+    const double dest_logical_x = x + (clipped_left - left);
+    const double dest_logical_y = y + (clipped_top - top);
+    const double draw_x = dest_logical_x * render_scale_;
+    const double draw_y = dest_logical_y * render_scale_;
+    const double draw_width = (clipped_right - clipped_left) * render_scale_;
+    const double draw_height = (clipped_bottom - clipped_top) * render_scale_;
+    const double source_scale = source.render_scale_;
+    const double source_left = clipped_left * source_scale;
+    const double source_top = clipped_top * source_scale;
+    const double source_right = clipped_right * source_scale;
+    const double source_bottom = clipped_bottom * source_scale;
+
+#if REGML_WII || REGML_PS2 || REGML_GLMODERN || REGML_GX2
+    if (gpu_) {
+        const int src_l = static_cast<int>(std::floor(source_left));
+        const int src_t = static_cast<int>(std::floor(source_top));
+        const int src_w = static_cast<int>(std::ceil(source_right)) - src_l;
+        const int src_h = static_cast<int>(std::ceil(source_bottom)) - src_t;
+        if (src_w <= 0 || src_h <= 0)
+            return;
+#if REGML_WII
+        wii_gpu_image(source.pixels_, source.width_, src_l, src_t, src_w, src_h, draw_x, draw_y,
+                      draw_width, draw_height, 0, 0xffffff, 1.0);
+        return;
+#elif REGML_PS2
+        if (&source == this) {
+            readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
+            if (!source.gpu_readback(readback_scratch_))
+                return;
+            ps2_gpu_image(readback_scratch_, source.width_, src_l, src_t, src_w, src_h, draw_x, draw_y,
+                          draw_width, draw_height, 0, 0xffffff, 1.0);
+        } else {
+            ps2_gpu_image(source.pixels_, source.width_, src_l, src_t, src_w, src_h, draw_x, draw_y,
+                          draw_width, draw_height, 0, 0xffffff, 1.0);
+        }
+        return;
+#elif REGML_GLMODERN
+        auto restore_gl_state = [&]() {
+            glmodern::gl_gpu_set_blend_enable(blend_enabled_);
+            glmodern::gl_gpu_set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
+            glmodern::gl_gpu_set_color_mask((color_write_mask_ & 0x00ff0000U) != 0,
+                                            (color_write_mask_ & 0x0000ff00U) != 0,
+                                            (color_write_mask_ & 0x000000ffU) != 0,
+                                            (color_write_mask_ & 0xff000000U) != 0);
+        };
+        glmodern::gl_gpu_set_blend_enable(false);
+        glmodern::gl_gpu_set_alpha_test(false, 0.0f);
+        glmodern::gl_gpu_set_color_mask(true, true, true, true);
+        if (source.gpu_surface_id() != 0 && &source != this) {
+            if (glmodern::gl_gpu_surface_draw(source.gpu_surface_id(), src_l, src_t, src_w, src_h, draw_x,
+                                              draw_y, draw_width, draw_height, 0, 0xffffff, 1.0)) {
+                restore_gl_state();
+                return;
+            }
+        }
+        if (&source == this || source.gpu_) {
+            readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
+            if (source.gpu_readback(readback_scratch_))
+                glmodern::gl_gpu_image(readback_scratch_, source.width_, src_l, src_t, src_w, src_h, draw_x,
+                                       draw_y, draw_width, draw_height, 0, 0xffffff, 1.0);
+        } else {
+            glmodern::gl_gpu_image(source.pixels_, source.width_, src_l, src_t, src_w, src_h, draw_x,
+                                   draw_y, draw_width, draw_height, 0, 0xffffff, 1.0);
+        }
+        restore_gl_state();
+        return;
+#elif REGML_GX2
+        auto restore_gx2_state = [&]() {
+            gx2::gx2_gpu_set_blend_enable(blend_enabled_);
+            gx2::gx2_gpu_set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
+            gx2::gx2_gpu_set_color_mask((color_write_mask_ & 0x00ff0000U) != 0,
+                                        (color_write_mask_ & 0x0000ff00U) != 0,
+                                        (color_write_mask_ & 0x000000ffU) != 0,
+                                        (color_write_mask_ & 0xff000000U) != 0);
+        };
+        gx2::gx2_gpu_set_blend_enable(false);
+        gx2::gx2_gpu_set_alpha_test(false, 0.0f);
+        gx2::gx2_gpu_set_color_mask(true, true, true, true);
+        if (source.gpu_surface_id() != 0 && &source != this) {
+            if (gx2::gx2_gpu_surface_draw(source.gpu_surface_id(), src_l, src_t, src_w, src_h, draw_x,
+                                          draw_y, draw_width, draw_height, 0, 0xffffff, 1.0)) {
+                restore_gx2_state();
+                return;
+            }
+        }
+        if (&source == this || source.gpu_) {
+            readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
+            if (source.gpu_readback(readback_scratch_))
+                gx2::gx2_gpu_image(readback_scratch_, source.width_, src_l, src_t, src_w, src_h, draw_x,
+                                   draw_y, draw_width, draw_height, 0, 0xffffff, 1.0);
+        } else {
+            gx2::gx2_gpu_image(source.pixels_, source.width_, src_l, src_t, src_w, src_h, draw_x, draw_y,
+                               draw_width, draw_height, 0, 0xffffff, 1.0);
+        }
+        restore_gx2_state();
+        return;
+#endif
+    }
+#endif
+
+    std::span<const std::uint32_t> source_pixels = source.pixels_;
+    if (source_pixels.size() != static_cast<std::size_t>(source.width_) * source.height_) {
+        if (!source.gpu_)
+            return;
+        readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
+        if (!source.gpu_readback(readback_scratch_))
+            return;
+        source_pixels = readback_scratch_;
+    }
+
+    if (render_scale_ == 1.0 && source.render_scale_ == 1.0) {
+        int src_x = static_cast<int>(std::floor(clipped_left));
+        int src_y = static_cast<int>(std::floor(clipped_top));
+        int dst_x = static_cast<int>(std::lround(draw_x));
+        int dst_y = static_cast<int>(std::lround(draw_y));
+        int copy_w = static_cast<int>(std::lround(clipped_right)) - src_x;
+        int copy_h = static_cast<int>(std::lround(clipped_bottom)) - src_y;
+        if (dst_x < 0) {
+            src_x -= dst_x;
+            copy_w += dst_x;
+            dst_x = 0;
+        }
+        if (dst_y < 0) {
+            src_y -= dst_y;
+            copy_h += dst_y;
+            dst_y = 0;
+        }
+        copy_w = std::min({copy_w, source.width_ - src_x, width_ - dst_x});
+        copy_h = std::min({copy_h, source.height_ - src_y, height_ - dst_y});
+        if (copy_w <= 0 || copy_h <= 0)
+            return;
+
+        if (&source == this) {
+            if (dst_y > src_y) {
+                for (int row = copy_h - 1; row >= 0; --row) {
+                    const auto *src =
+                        source_pixels.data() + static_cast<std::size_t>(src_y + row) * source.width_ + src_x;
+                    auto *dst = pixels_.data() + static_cast<std::size_t>(dst_y + row) * width_ + dst_x;
+                    std::copy_n(src, copy_w, dst);
+                }
+            } else if (dst_y == src_y && dst_x > src_x) {
+                for (int row = 0; row < copy_h; ++row) {
+                    const auto *src =
+                        source_pixels.data() + static_cast<std::size_t>(src_y + row) * source.width_ + src_x;
+                    auto *dst = pixels_.data() + static_cast<std::size_t>(dst_y + row) * width_ + dst_x;
+                    std::copy_backward(src, src + copy_w, dst + copy_w);
+                }
+            } else {
+                for (int row = 0; row < copy_h; ++row) {
+                    const auto *src =
+                        source_pixels.data() + static_cast<std::size_t>(src_y + row) * source.width_ + src_x;
+                    auto *dst = pixels_.data() + static_cast<std::size_t>(dst_y + row) * width_ + dst_x;
+                    std::copy_n(src, copy_w, dst);
+                }
+            }
+        } else {
+            for (int row = 0; row < copy_h; ++row) {
+                const auto *src =
+                    source_pixels.data() + static_cast<std::size_t>(src_y + row) * source.width_ + src_x;
+                auto *dst = pixels_.data() + static_cast<std::size_t>(dst_y + row) * width_ + dst_x;
+                std::copy_n(src, copy_w, dst);
+            }
+        }
+        return;
+    }
+
+    if (&source == this) {
+        readback_scratch_.assign(source_pixels.begin(), source_pixels.end());
+        source_pixels = readback_scratch_;
+    }
+
+    const double far_x = draw_x + draw_width;
+    const double far_y = draw_y + draw_height;
+    const int first_x =
+        static_cast<int>(std::clamp(std::floor(std::min(draw_x, far_x)), 0.0, static_cast<double>(width_)));
+    const int last_x =
+        static_cast<int>(std::clamp(std::ceil(std::max(draw_x, far_x)), 0.0, static_cast<double>(width_)));
+    const int first_y =
+        static_cast<int>(std::clamp(std::floor(std::min(draw_y, far_y)), 0.0, static_cast<double>(height_)));
+    const int last_y =
+        static_cast<int>(std::clamp(std::ceil(std::max(draw_y, far_y)), 0.0, static_cast<double>(height_)));
+    for (int destination_y = first_y; destination_y < last_y; ++destination_y) {
+        const double source_y = clipped_top + (destination_y + 0.5 - draw_y) / render_scale_;
+        if (source_y < clipped_top || source_y >= clipped_bottom)
+            continue;
+        const int source_pixel_y =
+            std::clamp(static_cast<int>(source_y * source_scale), 0, source.height_ - 1);
+        for (int destination_x = first_x; destination_x < last_x; ++destination_x) {
+            const double source_x = clipped_left + (destination_x + 0.5 - draw_x) / render_scale_;
+            if (source_x < clipped_left || source_x >= clipped_right)
+                continue;
+            const int source_pixel_x =
+                std::clamp(static_cast<int>(source_x * source_scale), 0, source.width_ - 1);
+            pixels_[static_cast<std::size_t>(destination_y) * width_ + destination_x] =
+                source_pixels[static_cast<std::size_t>(source_pixel_y) * source.width_ + source_pixel_x];
         }
     }
 }
