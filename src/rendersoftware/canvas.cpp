@@ -38,6 +38,10 @@ void blend_rgba_pixel(std::uint32_t &destination, std::uint32_t source) noexcept
     }
 
     const unsigned destination_alpha = destination >> 24;
+    if (destination_alpha == 0) {
+        destination = source;
+        return;
+    }
     const unsigned inverse = 255 - alpha;
     if (destination_alpha == 255) {
         const unsigned red =
@@ -50,15 +54,12 @@ void blend_rgba_pixel(std::uint32_t &destination, std::uint32_t source) noexcept
     }
 
     const unsigned output_alpha = alpha + (destination_alpha * inverse + 127) / 255;
-    const unsigned red = ((source >> 16) & 255) * alpha +
-                         ((((destination >> 16) & 255) * destination_alpha * inverse + 127) / 255);
-    const unsigned green = ((source >> 8) & 255) * alpha +
-                           ((((destination >> 8) & 255) * destination_alpha * inverse + 127) / 255);
-    const unsigned blue =
-        (source & 255) * alpha + (((destination & 255) * destination_alpha * inverse + 127) / 255);
-    destination = (output_alpha << 24) | (((red + output_alpha / 2) / output_alpha) << 16) |
-                  (((green + output_alpha / 2) / output_alpha) << 8) |
-                  ((blue + output_alpha / 2) / output_alpha);
+    const unsigned red =
+        (((source >> 16) & 255) * alpha + ((destination >> 16) & 255) * inverse + 127) / 255;
+    const unsigned green =
+        (((source >> 8) & 255) * alpha + ((destination >> 8) & 255) * inverse + 127) / 255;
+    const unsigned blue = ((source & 255) * alpha + (destination & 255) * inverse + 127) / 255;
+    destination = (output_alpha << 24) | (red << 16) | (green << 8) | blue;
 }
 std::uint32_t additive_blend_pixel(
     std::uint32_t destination, unsigned red, unsigned green, unsigned blue, unsigned alpha) noexcept {
@@ -385,6 +386,8 @@ void composite_custom_rgba4(std::uint32_t *destination,
     };
     const auto factor_words = [&](int type, const __m128i src, const __m128i dst, bool alpha_factor) {
         switch (type) {
+        case 1:
+            return _mm_setzero_si128();
         case 2:
             return full;
         case 3:
@@ -1021,6 +1024,9 @@ void Canvas::rgba_pixel_tinted(int x, int y, std::uint32_t rgba, unsigned tint, 
         const auto factors = [&](int type) {
             std::array<unsigned, 4> result{};
             switch (type) {
+            case 1:
+                result.fill(0);
+                break;
             case 2:
                 result.fill(255);
                 break;
@@ -1105,6 +1111,13 @@ void Canvas::rgba_pixel_tinted(int x, int y, std::uint32_t rgba, unsigned tint, 
         return;
     }
     const unsigned destination_alpha = dest >> 24;
+    if (destination_alpha == 0) {
+        const unsigned red = ((rgba >> 16) & 255) * ((tint >> 16) & 255) / 255;
+        const unsigned green = ((rgba >> 8) & 255) * ((tint >> 8) & 255) / 255;
+        const unsigned blue = (rgba & 255) * (tint & 255) / 255;
+        store_pixel(x, y, (source_alpha << 24) | (red << 16) | (green << 8) | blue);
+        return;
+    }
     if (destination_alpha == 255) {
         const unsigned inverse = 255 - source_alpha;
         const unsigned red = ((rgba >> 16) & 255) * ((tint >> 16) & 255) / 255;
@@ -1119,14 +1132,13 @@ void Canvas::rgba_pixel_tinted(int x, int y, std::uint32_t rgba, unsigned tint, 
         store_pixel(x, y, 0xff000000 | (output_red << 16) | (output_green << 8) | output_blue);
         return;
     }
-    const unsigned output_alpha = source_alpha + (destination_alpha * (255 - source_alpha) + 127) / 255;
+    const unsigned inverse = 255 - source_alpha;
+    const unsigned output_alpha = source_alpha + (destination_alpha * inverse + 127) / 255;
     unsigned result = output_alpha << 24;
     for (unsigned shift : {0U, 8U, 16U}) {
         const unsigned source = ((rgba >> shift) & 255) * ((tint >> shift) & 255) / 255;
         const unsigned previous = (dest >> shift) & 255;
-        const unsigned premultiplied =
-            source * source_alpha + (previous * destination_alpha * (255 - source_alpha) + 127) / 255;
-        result |= ((premultiplied + output_alpha / 2) / output_alpha) << shift;
+        result |= ((source * source_alpha + previous * inverse + 127) / 255) << shift;
     }
     store_pixel(x, y, result);
 }
@@ -1190,30 +1202,18 @@ void Canvas::rgba_span(int x, int y, int count, std::uint32_t rgba, unsigned tin
         auto *row = pixels_.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width_);
         for (int px = x; px < end; ++px) {
             const auto previous = row[px];
+            const unsigned previous_alpha = previous >> 24;
             std::uint32_t result;
-            if (alpha == 255 || (previous >> 24) == 255) {
-                const unsigned output_red =
-                    alpha == 255 ? red : (red * alpha + ((previous >> 16) & 255) * inverse + 127) / 255;
-                const unsigned output_green =
-                    alpha == 255 ? green : (green * alpha + ((previous >> 8) & 255) * inverse + 127) / 255;
-                const unsigned output_blue =
-                    alpha == 255 ? blue : (blue * alpha + (previous & 255) * inverse + 127) / 255;
-                result = 0xff000000 | (output_red << 16) | (output_green << 8) | output_blue;
+            if (alpha == 255) {
+                result = 0xff000000 | (red << 16) | (green << 8) | blue;
+            } else if (previous_alpha == 0) {
+                result = (alpha << 24) | (red << 16) | (green << 8) | blue;
             } else {
-                const unsigned previous_alpha = previous >> 24;
-                const unsigned output_alpha = alpha + (previous_alpha * inverse + 127) / 255;
-                const unsigned output_red =
-                    (red * alpha + (((previous >> 16) & 255) * previous_alpha * inverse + 127) / 255 +
-                     output_alpha / 2) /
-                    output_alpha;
-                const unsigned output_green =
-                    (green * alpha + (((previous >> 8) & 255) * previous_alpha * inverse + 127) / 255 +
-                     output_alpha / 2) /
-                    output_alpha;
-                const unsigned output_blue =
-                    (blue * alpha + ((previous & 255) * previous_alpha * inverse + 127) / 255 +
-                     output_alpha / 2) /
-                    output_alpha;
+                const unsigned output_alpha =
+                    previous_alpha == 255 ? 255U : alpha + (previous_alpha * inverse + 127) / 255;
+                const unsigned output_red = (red * alpha + ((previous >> 16) & 255) * inverse + 127) / 255;
+                const unsigned output_green = (green * alpha + ((previous >> 8) & 255) * inverse + 127) / 255;
+                const unsigned output_blue = (blue * alpha + (previous & 255) * inverse + 127) / 255;
                 result = (output_alpha << 24) | (output_red << 16) | (output_green << 8) | output_blue;
             }
             row[px] = (result & mask) | (previous & ~mask);
@@ -1871,8 +1871,11 @@ void Canvas::draw_surface_part(const Canvas &source,
     finite(sx);
     finite(sy);
     finite(opacity);
-    if (width <= 0 || height <= 0 || sx == 0 || sy == 0 || opacity <= 0 || source.width_ <= 0 ||
-        source.height_ <= 0)
+    const bool standard_alpha_blend =
+        blend_enabled_ && blend_factors_ == std::array<int, 4>{5, 6, 5, 6} &&
+        blend_equations_ == std::array<int, 2>{0, 0};
+    if (width <= 0 || height <= 0 || sx == 0 || sy == 0 || (opacity <= 0 && standard_alpha_blend) ||
+        source.width_ <= 0 || source.height_ <= 0)
         return;
 
     // Surface source rectangles use logical surface coordinates. Clip the

@@ -127,6 +127,7 @@ class GameAssets {
     void
     draw_sprite_pos(Canvas &canvas, int id, double frame, const std::array<double, 8> &corners, double alpha);
     [[nodiscard]] std::uint32_t sample_sprite(int id, double frame, double u, double v, bool repeat = true);
+    [[nodiscard]] std::uint64_t ensure_sprite_gpu_texture(int id, double frame);
     void draw_sprite_part(Canvas &canvas,
                           int id,
                           double frame,

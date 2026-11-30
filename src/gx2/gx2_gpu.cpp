@@ -288,6 +288,7 @@ void gx2_gpu_presented() {
 
 void gx2_gpu_box(double x, double y, double w, double h, std::uint32_t rgba) {
     if (w <= 0.0 || h <= 0.0) return;
+    if ((rgba >> 24) == 0 && s_batcher.is_default_alpha_blend()) return;
     ensure_batch_started();
     s_batcher.draw_quad(nullptr,
                         static_cast<float>(x),
@@ -301,6 +302,7 @@ void gx2_gpu_box(double x, double y, double w, double h, std::uint32_t rgba) {
 
 void gx2_gpu_circle(double x, double y, double r, bool outline, std::uint32_t rgba) {
     if (r <= 0.0) return;
+    if ((rgba >> 24) == 0 && s_batcher.is_default_alpha_blend()) return;
     ensure_batch_started();
     const std::uint32_t col = unpack_rgba(rgba);
     const auto &pts = unit_circle();
@@ -334,6 +336,7 @@ void gx2_gpu_circle(double x, double y, double r, bool outline, std::uint32_t rg
 }
 
 void gx2_gpu_triangle(double x1, double y1, double x2, double y2, double x3, double y3, std::uint32_t rgba) {
+    if ((rgba >> 24) == 0 && s_batcher.is_default_alpha_blend()) return;
     ensure_batch_started();
     s_batcher.draw_triangle(static_cast<float>(x1), static_cast<float>(y1),
                             static_cast<float>(x2), static_cast<float>(y2),
@@ -587,10 +590,22 @@ void gx2_gpu_surface_destroy(std::uint32_t surface_id) {
 }
 
 void gx2_gpu_surface_bind(std::uint32_t surface_id, int width, int height) {
-    if (s_bound_surface_id == surface_id) {
-        if (surface_id == 0) {
-            gx2_gpu_set_viewport(width, height);
-        }
+    if (!ensure_initialized()) return;
+    if (surface_id != 0 && s_surfaces.find(surface_id) == s_surfaces.end()) {
+        return;
+    }
+    if (surface_id == 0) {
+        if (width > 0) s_main_width = width;
+        if (height > 0) s_main_height = height;
+    }
+    int target_w = width > 0 ? width : s_main_width;
+    int target_h = height > 0 ? height : s_main_height;
+    if (surface_id != 0) {
+        const auto &surf = s_surfaces.at(surface_id);
+        target_w = surf->width;
+        target_h = surf->height;
+    }
+    if (s_bound_surface_id == surface_id && s_viewport_width == target_w && s_viewport_height == target_h) {
         return;
     }
     gx2_gpu_flush();
@@ -608,15 +623,13 @@ void gx2_gpu_surface_bind(std::uint32_t surface_id, int width, int height) {
         if (GX2ColorBuffer *tv = WHBGfxGetTVColourBuffer()) {
             GX2SetColorBuffer(tv, GX2_RENDER_TARGET_0);
         }
-        s_main_width = width;
-        s_main_height = height;
-        s_viewport_width = width;
-        s_viewport_height = height;
+        s_viewport_width = target_w;
+        s_viewport_height = target_h;
         set_tv_viewport_and_scissor();
         if (s_batcher.is_active()) {
             s_batcher.set_projection(Gx2Mat4::ortho(0.0f,
-                                                    static_cast<float>(width),
-                                                    static_cast<float>(height),
+                                                    static_cast<float>(target_w),
+                                                    static_cast<float>(target_h),
                                                     0.0f));
         }
         return;
@@ -625,8 +638,8 @@ void gx2_gpu_surface_bind(std::uint32_t surface_id, int width, int height) {
     if (it == s_surfaces.end()) return;
     s_bound_surface_id = surface_id;
     GX2SetColorBuffer(&it->second->color_buffer, GX2_RENDER_TARGET_0);
-    s_viewport_width = it->second->width;
-    s_viewport_height = it->second->height;
+    s_viewport_width = target_w;
+    s_viewport_height = target_h;
     GX2SetViewport(0.0f, 0.0f, static_cast<float>(s_viewport_width), static_cast<float>(s_viewport_height), 0.0f, 1.0f);
     GX2SetScissor(0, 0, static_cast<std::uint32_t>(s_viewport_width), static_cast<std::uint32_t>(s_viewport_height));
     if (s_batcher.is_active()) {
@@ -669,8 +682,17 @@ bool gx2_gpu_surface_draw(std::uint32_t surface_id,
                           double angle,
                           unsigned tint,
                           double opacity) {
+    if (surface_id == 0 || surface_id == s_bound_surface_id) {
+        return false;
+    }
     auto it = s_surfaces.find(surface_id);
-    if (it == s_surfaces.end()) return false;
+    if (it == s_surfaces.end()) {
+        return false;
+    }
+    if ((opacity <= 0.0 && s_batcher.is_default_alpha_blend()) ||
+        width <= 0.0 || height <= 0.0 || dw == 0.0 || dh == 0.0) {
+        return true;
+    }
 
     ensure_batch_started();
     const float sw = static_cast<float>(it->second->width);
@@ -690,6 +712,59 @@ bool gx2_gpu_surface_draw(std::uint32_t surface_id,
                         static_cast<float>(angle));
     s_dirty = true;
     return true;
+}
+
+bool gx2_gpu_shader_compile(int id,
+                            std::string_view name,
+                            std::string_view glsl_es_vertex,
+                            std::string_view glsl_es_fragment,
+                            std::string_view glsl_vertex,
+                            std::string_view glsl_fragment) {
+    // GX2 uses precompiled GFD binary shaders; runtime GLSL compilation is unsupported.
+    (void)id;
+    (void)name;
+    (void)glsl_es_vertex;
+    (void)glsl_es_fragment;
+    (void)glsl_vertex;
+    (void)glsl_fragment;
+    return false;
+}
+
+bool gx2_gpu_shader_is_compiled(int id) {
+    (void)id;
+    return false;
+}
+
+void gx2_gpu_shader_set(int id) {
+    (void)id;
+}
+
+void gx2_gpu_shader_set_uniform_f(int id, std::string_view name, std::span<const double> values) {
+    (void)id;
+    (void)name;
+    (void)values;
+}
+
+void gx2_gpu_shader_set_uniform_i(int id, std::string_view name, std::span<const double> values) {
+    (void)id;
+    (void)name;
+    (void)values;
+}
+
+void gx2_gpu_shader_bind_texture_stage(int id,
+                                       std::string_view sampler_name,
+                                       std::uint64_t image_key,
+                                       std::span<const std::uint32_t> pixels,
+                                       int width,
+                                       int height,
+                                       std::uint32_t surface_id) {
+    (void)id;
+    (void)sampler_name;
+    (void)image_key;
+    (void)pixels;
+    (void)width;
+    (void)height;
+    (void)surface_id;
 }
 
 } // namespace regml::gx2

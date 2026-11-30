@@ -1258,7 +1258,11 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
     trace_stage("session.begin");
     try {
         game = std::make_unique<GameSession>(package, options.seed, options.save_directory,
+#if REGML_WITH_SDL2 || REGML_WII || REGML_PS2
                                              video_window ? video_window->gamepad_state() : GamepadState{},
+#else
+                                             GamepadState{},
+#endif
                                              options.start_room, options.boot_frames);
         trace_stage("session.ready", game.get());
     } catch (const Error &error) {

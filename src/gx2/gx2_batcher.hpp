@@ -69,6 +69,12 @@ public:
 
     [[nodiscard]] bool is_active() const noexcept { return in_begin_; }
     [[nodiscard]] bool blend_enabled() const noexcept { return blend_state_.enabled; }
+    [[nodiscard]] bool is_default_alpha_blend() const noexcept {
+        return blend_state_.enabled &&
+               blend_state_.src_rgb == 5 && blend_state_.dst_rgb == 6 &&
+               blend_state_.src_a == 5 && blend_state_.dst_a == 6 &&
+               blend_state_.eq_rgb == 0 && blend_state_.eq_a == 0;
+    }
     [[nodiscard]] bool alpha_test_enabled() const noexcept { return alpha_test_enabled_; }
     [[nodiscard]] float alpha_test_ref() const noexcept { return alpha_test_ref_; }
     [[nodiscard]] std::size_t draw_call_count() const noexcept { return draw_call_count_; }

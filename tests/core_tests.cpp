@@ -1116,6 +1116,101 @@ int main(int argc, char **argv) {
              check(screen.pixel(240 / divisor, 200 / divisor) == 0xff808080,
                    "downscaled surfaces sample once instead of blending overlapping source pixels");
          }},
+        {"bm_zero and bm_subtract blend modes on Canvas",
+         [] {
+             regml::Canvas canvas(8, 4);
+             canvas.clear(0x4080c0);
+             canvas.blend_mode(1, 1, 1, 1); // bm_zero for src and dst
+             canvas.rgba_pixel_tinted(0, 0, 0x80ff8040, 0xffffff, 1);
+             canvas.rgba_span(1, 0, 4, 0x80ff8040, 0xffffff, 1);
+             canvas.color(0x204060);
+             canvas.alpha(0.5);
+             canvas.rectangle(0, 1, 5, 2, false);
+             for (int x = 0; x < 5; ++x) {
+                 check(canvas.pixel(x, 0) == 0x00000000, "bm_zero zeroes pixel and span output");
+                 check(canvas.pixel(x, 1) == 0x00000000, "bm_zero zeroes rectangle output");
+             }
+
+             canvas.clear(0xffffff);
+             canvas.blend_mode(1, 4, 1, 4); // bm_subtract
+             canvas.rgba_pixel_tinted(0, 0, 0x80402010, 0xffffff, 1);
+             canvas.rgba_span(1, 0, 4, 0x80402010, 0xffffff, 1);
+             for (int x = 0; x < 5; ++x)
+                 check(canvas.pixel(x, 0) == 0x7fbfdfef,
+                       "bm_subtract multiplies destination by inverse source without adding source");
+
+             canvas.clear(0x808080);
+             canvas.rgba_pixel_tinted(0, 1, 0xff804000, 0xffffff, 1);
+             canvas.rgba_span(1, 1, 4, 0xff804000, 0xffffff, 1);
+             for (int x = 0; x < 5; ++x)
+                 check(canvas.pixel(x, 1) == 0x00406080,
+                       "bm_subtract preserves per-channel inverse-source scaling on non-white destination");
+         }},
+        {"semi-transparent draws onto transparent Canvas preserve faint glow RGB",
+         [] {
+             regml::Canvas canvas(8, 4);
+             canvas.clear_transparent();
+             canvas.rgba_pixel_tinted(0, 0, 0x20402010, 0xffffff, 1);
+             check(canvas.pixel(0, 0) == 0x20402010,
+                   "per-pixel draw onto dst_a==0 preserves faint glow RGB");
+
+             canvas.rgba_span(0, 1, 4, 0x20402010, 0xffffff, 1);
+             for (int x = 0; x < 4; ++x)
+                 check(canvas.pixel(x, 1) == 0x20402010,
+                       "span draw onto dst_a==0 preserves faint glow RGB");
+
+             const std::array<std::uint32_t, 4> sprite = {0x40603018, 0x40603018, 0x40603018, 0x40603018};
+             canvas.blit_rgba(sprite, 4, 0, 0, 0, 2, 4, 1, 0xffffff, 0.5);
+             for (int x = 0; x < 4; ++x)
+                 check(canvas.pixel(x, 2) == 0x20603018,
+                       "semi-transparent sprite blit onto dst_a==0 does not boost RGB");
+
+             canvas.color(0x102040); // GML BGR -> R=0x40, G=0x20, B=0x10
+             canvas.alpha(32.0 / 255.0);
+             canvas.rectangle(0, 3, 4, 4, false);
+             for (int x = 0; x < 4; ++x)
+                 check(canvas.pixel(x, 3) == 0xff080402,
+                       "semi-transparent color rectangle onto dst_a==0 does not boost RGB");
+         }},
+        {"masked rgba_span and custom-blend blit_rgba/draw_surface_part parity",
+         [] {
+             regml::Canvas span_canvas(8, 2), pixel_canvas(8, 2);
+             span_canvas.clear_transparent();
+             pixel_canvas.clear_transparent();
+             for (auto *target : {&span_canvas, &pixel_canvas}) {
+                 target->rgba_pixel_tinted(0, 0, 0x40804020, 0xffffff, 1);
+                 target->rgba_pixel_tinted(1, 0, 0x40804020, 0xffffff, 1);
+                 target->rgba_pixel_tinted(2, 0, 0x40804020, 0xffffff, 1);
+                 target->rgba_pixel_tinted(3, 0, 0x40804020, 0xffffff, 1);
+                 target->color_write_enable(true, true, true, false);
+             }
+             span_canvas.rgba_span(0, 0, 6, 0x802060a0, 0xffffff, 1);
+             for (int x = 0; x < 6; ++x)
+                 pixel_canvas.rgba_pixel_tinted(x, 0, 0x802060a0, 0xffffff, 1);
+             check(span_canvas.hash() == pixel_canvas.hash(),
+                   "masked rgba_span matches straight-alpha rgba_pixel_tinted on partial and zero dst_a");
+
+             regml::Canvas surface(4, 2), blit_canvas(4, 2), ref_canvas(4, 2);
+             surface.clear_transparent();
+             for (int x = 0; x < 4; ++x)
+                 surface.rgba_pixel_tinted(x, 0, 0x804080c0, 0xffffff, 1);
+             blit_canvas.clear(0x204060);
+             ref_canvas.clear(0x204060);
+             blit_canvas.blend_mode(11, 2, 11, 2); // GL_SRC_ALPHA_SATURATE, GL_ONE
+             ref_canvas.blend_mode(11, 2, 11, 2);
+             const std::array<std::uint32_t, 4> src_row = {0x804080c0, 0x804080c0, 0x804080c0, 0x804080c0};
+             blit_canvas.blit_rgba(src_row, 4, 0, 0, 0, 0, 4, 1, 0xffffff, 1);
+             for (int x = 0; x < 4; ++x)
+                 ref_canvas.rgba_pixel_tinted(x, 0, src_row[static_cast<std::size_t>(x)], 0xffffff, 1);
+             check(blit_canvas.hash() == ref_canvas.hash(),
+                   "SSE2 composite_custom_rgba4 matches scalar rgba_pixel_tinted for src_alpha_saturate");
+
+             blit_canvas.blend_mode(1, 1, 1, 1); // bm_zero
+             blit_canvas.draw_surface_part(surface, 0, 0, 4, 1, 0, 1, 1, 1, 0xffffff, 0);
+             for (int x = 0; x < 4; ++x)
+                 check(blit_canvas.pixel(x, 1) == 0x00000000,
+                       "draw_surface_part with bm_zero and opacity 0 zeroes destination");
+         }},
     };
     int failed = 0;
     for (const auto &[name, test] : tests) {

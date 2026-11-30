@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace regml::gx2 {
@@ -98,5 +99,23 @@ bool gx2_gpu_surface_draw(std::uint32_t surface_id,
                           double angle,
                           unsigned tint,
                           double opacity);
+
+bool gx2_gpu_shader_compile(int id,
+                            std::string_view name,
+                            std::string_view glsl_es_vertex,
+                            std::string_view glsl_es_fragment,
+                            std::string_view glsl_vertex,
+                            std::string_view glsl_fragment);
+bool gx2_gpu_shader_is_compiled(int id);
+void gx2_gpu_shader_set(int id);
+void gx2_gpu_shader_set_uniform_f(int id, std::string_view name, std::span<const double> values);
+void gx2_gpu_shader_set_uniform_i(int id, std::string_view name, std::span<const double> values);
+void gx2_gpu_shader_bind_texture_stage(int id,
+                                       std::string_view sampler_name,
+                                       std::uint64_t image_key,
+                                       std::span<const std::uint32_t> pixels,
+                                       int width,
+                                       int height,
+                                       std::uint32_t surface_id);
 
 } // namespace regml::gx2

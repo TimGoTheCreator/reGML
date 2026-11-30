@@ -26,6 +26,7 @@ struct Box {
 
 SpriteBatcher s_batcher;
 TextureCache s_texture_cache;
+GmlShaderCache s_gml_shaders;
 
 std::size_t s_current_frame = 0;
 std::size_t s_flush_draw_calls = 0;
@@ -43,6 +44,7 @@ int s_viewport_height = 480;
 int s_main_width = 640;
 int s_main_height = 480;
 GLint s_main_vp[4] = {0, 0, 0, 0};
+GLint s_main_fbo = 0;
 bool s_main_vp_saved = false;
 std::unordered_map<std::uint32_t, std::unique_ptr<GLFramebuffer>> s_surfaces;
 std::uint32_t s_next_surface_id = 1;
@@ -697,11 +699,20 @@ std::uint32_t gl_gpu_surface_create(int width, int height) {
     if (glBindFramebuffer) {
         glBindFramebuffer(GL_FRAMEBUFFER, fbo->fbo_id());
     }
+    if (glColorMask) {
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    }
     if (glClearColor) {
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     }
     if (glClear) {
         glClear(GL_COLOR_BUFFER_BIT);
+    }
+    if (glColorMask) {
+        glColorMask(s_color_mask_r ? GL_TRUE : GL_FALSE,
+                    s_color_mask_g ? GL_TRUE : GL_FALSE,
+                    s_color_mask_b ? GL_TRUE : GL_FALSE,
+                    s_color_mask_a ? GL_TRUE : GL_FALSE);
     }
     if (glBindFramebuffer) {
         glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prev_fbo));
@@ -730,6 +741,7 @@ void gl_gpu_surface_bind(std::uint32_t surface_id, int width, int height) {
     }
     if (s_bound_surface_id == 0 && surface_id != 0 && glGetIntegerv) {
         glGetIntegerv(GL_VIEWPORT, s_main_vp);
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &s_main_fbo);
         s_main_vp_saved = (s_main_vp[2] > 0 && s_main_vp[3] > 0);
     }
     if (surface_id == 0) {
@@ -750,7 +762,9 @@ void gl_gpu_surface_bind(std::uint32_t surface_id, int width, int height) {
         s_batcher.end();
     }
     if (surface_id == 0) {
-        GLFramebuffer::unbind();
+        if (glBindFramebuffer) {
+            glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(s_main_fbo));
+        }
         if (s_main_vp_saved && glViewport) {
             glViewport(s_main_vp[0], s_main_vp[1], s_main_vp[2], s_main_vp[3]);
         }
@@ -798,12 +812,18 @@ bool gl_gpu_surface_draw(std::uint32_t surface_id,
                          double angle,
                          unsigned tint,
                          double opacity) {
-    if (surface_id == 0 || (opacity <= 0.0 && is_default_alpha_blend()) || width <= 0.0 || height <= 0.0 || dw == 0.0 || dh == 0.0) {
+    if (surface_id == 0 || surface_id == s_bound_surface_id) {
         return false;
     }
     const auto it = s_surfaces.find(surface_id);
     if (it == s_surfaces.end() || !it->second->valid()) {
         return false;
+    }
+    if ((opacity <= 0.0 && is_default_alpha_blend()) || width <= 0.0 || height <= 0.0 || dw == 0.0 || dh == 0.0) {
+        return true;
+    }
+    if (!s_in_render || !s_batcher.is_active()) {
+        gl_gpu_begin();
     }
     const GLuint tex_id = it->second->texture_id();
     const float fw = static_cast<float>(it->second->width());
@@ -824,6 +844,89 @@ bool gl_gpu_surface_draw(std::uint32_t surface_id,
                         u0, v0, u1, v1, c, static_cast<float>(angle));
     s_dirty = true;
     return true;
+}
+
+bool gl_gpu_shader_compile(int id,
+                           std::string_view name,
+                           std::string_view glsl_es_vertex,
+                           std::string_view glsl_es_fragment,
+                           std::string_view glsl_vertex,
+                           std::string_view glsl_fragment) {
+    if (id < 0)
+        return false;
+    return s_gml_shaders.compile(
+        id, GmlShaderSource{name, glsl_es_vertex, glsl_es_fragment, glsl_vertex, glsl_fragment});
+}
+
+bool gl_gpu_shader_is_compiled(int id) {
+    return id >= 0 && s_gml_shaders.is_compiled(id);
+}
+
+void gl_gpu_shader_set(int id) {
+    if (s_batcher.is_active())
+        s_batcher.flush();
+    Shader *shader = id >= 0 ? s_gml_shaders.get(id) : nullptr;
+    s_batcher.set_shader(shader);
+    if (shader) {
+        shader->bind();
+        const int w = s_viewport_width > 0 ? s_viewport_width : 640;
+        const int h = s_viewport_height > 0 ? s_viewport_height : 480;
+        shader->apply_gm_builtins(Mat4::ortho_2d(static_cast<float>(w), static_cast<float>(h)),
+                                  s_alpha_test_enabled, s_alpha_test_ref);
+    }
+}
+
+void gl_gpu_shader_set_uniform_f(int id, std::string_view name, std::span<const double> values) {
+    Shader *shader = id >= 0 ? s_gml_shaders.get(id) : nullptr;
+    if (!shader)
+        return;
+    if (s_batcher.is_active())
+        s_batcher.flush();
+    const GLint loc = shader->get_uniform(name);
+    if (loc >= 0) {
+        shader->bind();
+        shader->set_uniform_f(loc, values);
+    }
+}
+
+void gl_gpu_shader_set_uniform_i(int id, std::string_view name, std::span<const double> values) {
+    Shader *shader = id >= 0 ? s_gml_shaders.get(id) : nullptr;
+    if (!shader)
+        return;
+    if (s_batcher.is_active())
+        s_batcher.flush();
+    const GLint loc = shader->get_uniform(name);
+    if (loc >= 0) {
+        shader->bind();
+        shader->set_uniform_i(loc, values);
+    }
+}
+
+void gl_gpu_shader_bind_texture_stage(int id,
+                                      std::string_view sampler_name,
+                                      std::uint64_t image_key,
+                                      std::span<const std::uint32_t> pixels,
+                                      int width,
+                                      int height,
+                                      std::uint32_t surface_id) {
+    Shader *shader = id >= 0 ? s_gml_shaders.get(id) : nullptr;
+    if (!shader)
+        return;
+    const int slot = shader->get_sampler_index(sampler_name);
+    if (slot < 0)
+        return;
+    if (s_batcher.is_active())
+        s_batcher.flush();
+    GLuint tex_id = 0;
+    if (surface_id != 0) {
+        if (const auto found = s_surfaces.find(surface_id); found != s_surfaces.end() && found->second)
+            tex_id = found->second->texture_id();
+    } else if (image_key != 0) {
+        tex_id = s_texture_cache.get(image_key);
+        if (tex_id == 0 && !pixels.empty() && width > 0 && height > 0)
+            tex_id = s_texture_cache.get_or_upload(image_key, pixels, width, height);
+    }
+    Shader::bind_texture_stage(slot, tex_id);
 }
 
 } // namespace regml::glmodern

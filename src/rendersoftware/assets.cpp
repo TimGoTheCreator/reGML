@@ -2288,6 +2288,34 @@ void GameAssets::draw_sprite_pos(
     draw_triangle(0, 1, 2, {0, 0}, {1, 0}, {1, 1}, false);
     draw_triangle(0, 2, 3, {0, 0}, {1, 1}, {0, 1}, true);
 }
+std::uint64_t GameAssets::ensure_sprite_gpu_texture(int id, double frame) {
+#if REGML_GLMODERN
+    if (!sprite_exists(id) || !std::isfinite(frame))
+        return 0;
+    const auto &spr = sprite(id);
+    if (spr.frames.empty())
+        return 0;
+    const auto region_index = spr.frames[frame_index(frame, spr.frames.size())];
+    if (region_index == std::numeric_limits<std::uint32_t>::max())
+        return 0;
+    const auto &entry = regions_[region_index];
+    const auto &r = entry.region;
+    if (r.w <= 0 || r.h <= 0)
+        return 0;
+    const std::uint64_t key =
+        (static_cast<std::uint64_t>(cache_generation_) << 32) | (region_index + 1U);
+    if (!glmodern::gl_gpu_has_cached_image(key)) {
+        int source_x = 0, source_y = 0;
+        const auto &page = region_pixels(r, source_x, source_y);
+        glmodern::gl_gpu_preload_image(page.pixels, page.width, source_x, source_y, r.w, r.h, key);
+    }
+    return key;
+#else
+    (void)id;
+    (void)frame;
+    return 0;
+#endif
+}
 std::uint32_t GameAssets::sample_sprite(int id, double frame, double u, double v, bool repeat) {
     const auto &spr = sprite(id);
     if (spr.frames.empty())

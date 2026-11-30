@@ -17,6 +17,9 @@
 #if REGML_WIIU
 #include "platform/wiiu/paths.hpp"
 #endif
+#if REGML_GLMODERN
+#include "glmodern/gl_gpu.hpp"
+#endif
 #if REGML_GX2
 #include "gx2/gx2_gpu.hpp"
 #endif
@@ -1041,8 +1044,19 @@ struct GameSession::Impl {
         const double scale_y = std::isfinite(height) && height > 0 ? canvas.logical_height() / height : 1.0;
         assets.view(0, 0, scale_x, scale_y, 0, 0);
     }
-    void bind_gx2_target(Canvas &target) {
-#if REGML_GX2
+    void bind_gpu_target(Canvas &target) {
+#if REGML_GLMODERN
+        if (!canvas.gpu_target())
+            return;
+        if (&target == &canvas) {
+            glmodern::gl_gpu_surface_bind(0, canvas.logical_width(), canvas.logical_height());
+            return;
+        }
+        if (target.gpu_surface_id() == 0)
+            target.enable_gpu_surface();
+        if (target.gpu_surface_id() != 0)
+            glmodern::gl_gpu_surface_bind(target.gpu_surface_id(), target.width(), target.height());
+#elif REGML_GX2
         if (!canvas.gpu_target())
             return;
         if (&target == &canvas) {
@@ -1495,7 +1509,35 @@ struct GameSession::Impl {
             return rgba;
         }
     }
-    bool shader_is_supported(int shader) const noexcept { return shader == shoujo_shader && shader >= 0; }
+    bool ensure_gpu_shader_compiled(int shader) {
+#if REGML_GLMODERN
+        if (!canvas.gpu_target() || shader < 0 || static_cast<std::size_t>(shader) >= shaders.size())
+            return false;
+        if (glmodern::gl_gpu_shader_is_compiled(shader))
+            return true;
+        const auto &res = shaders[static_cast<std::size_t>(shader)];
+        return glmodern::gl_gpu_shader_compile(shader, res.name, res.sources[0], res.sources[1],
+                                               res.sources[2], res.sources[3]);
+#elif REGML_GX2
+        if (!canvas.gpu_target() || shader < 0 || static_cast<std::size_t>(shader) >= shaders.size())
+            return false;
+        if (gx2::gx2_gpu_shader_is_compiled(shader))
+            return true;
+        const auto &res = shaders[static_cast<std::size_t>(shader)];
+        return gx2::gx2_gpu_shader_compile(shader, res.name, res.sources[0], res.sources[1],
+                                           res.sources[2], res.sources[3]);
+#else
+        (void)shader;
+        return false;
+#endif
+    }
+    bool shader_is_supported(int shader) {
+#if REGML_GLMODERN || REGML_GX2
+        if (canvas.gpu_target())
+            return ensure_gpu_shader_compiled(shader);
+#endif
+        return shader == shoujo_shader && shader >= 0;
+    }
     void configure_blend(Canvas &target) const noexcept {
         target.blend_mode(gpu_blend_factors[0], gpu_blend_factors[1], gpu_blend_factors[2],
                           gpu_blend_factors[3], gpu_blend_equations[0], gpu_blend_equations[1]);
@@ -1507,11 +1549,51 @@ struct GameSession::Impl {
             configure_blend(surface);
         }
     }
-    void configure_shader(Canvas &target) noexcept {
+    void configure_shader(Canvas &target) {
+#if REGML_GLMODERN
+        if (target.gpu_target()) {
+            target.pixel_shader(nullptr);
+            if (active_shader >= 0 && ensure_gpu_shader_compiled(active_shader)) {
+                glmodern::gl_gpu_shader_set(active_shader);
+                for (const auto &[handle, uniform] : shader_uniforms) {
+                    (void)handle;
+                    if (uniform.shader != active_shader || uniform.sampler || uniform.values.empty())
+                        continue;
+                    glmodern::gl_gpu_shader_set_uniform_f(active_shader, uniform.name, uniform.values);
+                }
+            } else {
+                glmodern::gl_gpu_shader_set(-1);
+            }
+            return;
+        }
+#elif REGML_GX2
+        if (target.gpu_target()) {
+            target.pixel_shader(nullptr);
+            if (active_shader >= 0 && ensure_gpu_shader_compiled(active_shader)) {
+                gx2::gx2_gpu_shader_set(active_shader);
+                for (const auto &[handle, uniform] : shader_uniforms) {
+                    (void)handle;
+                    if (uniform.shader != active_shader || uniform.sampler || uniform.values.empty())
+                        continue;
+                    gx2::gx2_gpu_shader_set_uniform_f(active_shader, uniform.name, uniform.values);
+                }
+            } else {
+                gx2::gx2_gpu_shader_set(-1);
+            }
+            return;
+        }
+#endif
         if (shader_is_supported(active_shader) && !target.gpu_target())
             target.pixel_shader(&Impl::pixel_shader, this);
         else
             target.pixel_shader(nullptr);
+    }
+    void sync_target_draw_state(Canvas &target) {
+        target.color(draw_color);
+        target.alpha(draw_alpha);
+        configure_blend(target);
+        bind_gpu_target(target);
+        configure_shader(target);
     }
     void set_shader_uniform_values(std::span<const Value> args) {
         if (args.size() < 2)
@@ -10145,7 +10227,10 @@ struct GameSession::Impl {
                 if (static_cast<std::uint64_t>(width) * height > 64ULL * 1024 * 1024)
                     return std::monostate{};
                 if (id == 0) {
+                    const bool was_gpu = this->canvas.gpu_target();
                     this->canvas = Canvas(width, height, true);
+                    if (was_gpu)
+                        this->canvas.gpu_target(true);
                     configure_blend(this->canvas);
                     this->canvas.color_write_enable(color_write_enable[0], color_write_enable[1],
                                                     color_write_enable[2], color_write_enable[3]);
@@ -10161,6 +10246,10 @@ struct GameSession::Impl {
                     surfaces.at(id).blend_enable(blend_enabled);
                     surfaces.at(id).alpha_test_enable(alpha_test_enabled);
                     surfaces.at(id).alpha_test_ref(alpha_test_reference);
+                }
+                if (surface_target == id) {
+                    bind_gpu_target(current_canvas());
+                    configure_shader(current_canvas());
                 }
                 return std::monostate{};
             }
@@ -10214,8 +10303,7 @@ struct GameSession::Impl {
                 surface_target = id;
                 if (id != 0 && id != app_surface_id)
                     assets.view(0, 0, 1, 1, 0, 0);
-                bind_gx2_target(current_canvas());
-                configure_shader(current_canvas());
+                sync_target_draw_state(current_canvas());
                 return true;
             }
             if (name == "surface_reset_target") {
@@ -10227,8 +10315,7 @@ struct GameSession::Impl {
                     surface_view_stack.pop_back();
                     assets.view(v[0], v[1], v[2], v[3], v[4], v[5]);
                 }
-                bind_gx2_target(current_canvas());
-                configure_shader(current_canvas());
+                sync_target_draw_state(current_canvas());
                 return std::monostate{};
             }
             if (name == "surface_free") {
@@ -10241,8 +10328,7 @@ struct GameSession::Impl {
                 std::erase(surface_target_stack, id);
                 forget_surface_texture(id);
                 surfaces.erase(id);
-                bind_gx2_target(current_canvas());
-                configure_shader(current_canvas());
+                sync_target_draw_state(current_canvas());
                 return std::monostate{};
             }
             if (name == "draw_surface_part_ext") {
@@ -10262,7 +10348,7 @@ struct GameSession::Impl {
                                              n(7) * assets.view_scale_x(), n(8) * assets.view_scale_y(),
                                              static_cast<unsigned>(n(9)), n(10));
                 };
-                if (&target == source) {
+                if (&target == source && !target.gpu_target()) {
                     const Canvas source_copy = *source;
                     draw(source_copy);
                 } else
@@ -10289,7 +10375,7 @@ struct GameSession::Impl {
                                         extended ? static_cast<unsigned>(n(6)) : 0xffffff,
                                         extended ? n(7) : 1);
                 };
-                if (&target == source) {
+                if (&target == source && !target.gpu_target()) {
                     const Canvas source_copy = *source;
                     draw(source_copy);
                 } else
@@ -10324,7 +10410,7 @@ struct GameSession::Impl {
                             target.draw_surface(source, tile_x, tile_y, sx, sy, 0,
                                                 static_cast<unsigned>(n(5)), n(6));
                 };
-                if (&target == source_ptr) {
+                if (&target == source_ptr && !target.gpu_target()) {
                     const Canvas source_copy = *source_ptr;
                     draw_tiles(source_copy);
                 } else
@@ -10348,12 +10434,12 @@ struct GameSession::Impl {
                 const Canvas *src = resolve_canvas(src_id);
                 if (!dst || !src)
                     return std::monostate{};
-                bind_gx2_target(*dst);
+                bind_gpu_target(*dst);
                 if (is_part)
                     dst->copy_surface_part(*src, n(4), n(5), n(6), n(7), n(1), n(2));
                 else
                     dst->copy_surface(*src, n(1), n(2));
-                bind_gx2_target(current_canvas());
+                bind_gpu_target(current_canvas());
                 return std::monostate{};
             }
             if (name == "string_width")
@@ -10658,7 +10744,7 @@ struct GameSession::Impl {
                 equations->elements[1] = std::int32_t{gpu_blend_equations[1]};
                 return equations;
             }
-            if (name == "gpu_set_blendmode") {
+            if (name == "gpu_set_blendmode" || name == "draw_set_blend_mode") {
                 gpu_blend_mode = number(args[0]);
                 gpu_blend_equations = {0, 0};
                 // presets are normal add max substract and reverse-subtract
@@ -10689,7 +10775,8 @@ struct GameSession::Impl {
                 configure_blend();
                 return std::monostate{};
             }
-            if (name == "gpu_set_blendmode_ext" || name == "gpu_set_blendmode_ext_sepalpha") {
+            if (name == "gpu_set_blendmode_ext" || name == "gpu_set_blendmode_ext_sepalpha" ||
+                name == "draw_set_blend_mode_ext") {
                 const bool separate_alpha = name == "gpu_set_blendmode_ext_sepalpha";
                 if (args.size() == 1) {
                     const auto *values = std::get_if<ArrayPtr>(&args[0]);
@@ -12663,7 +12750,7 @@ struct GameSession::Impl {
                 return std::monostate{};
             }
             if (name == "shaders_are_supported")
-                return shoujo_shader >= 0 && !this->canvas.gpu_target();
+                return this->canvas.gpu_target() || shoujo_shader >= 0;
             if (name == "shader_is_compiled")
                 return shader_is_supported(static_cast<int>(n(0)));
             if (name == "shader_get_uniform" || name == "shader_get_sampler_index")
@@ -12684,6 +12771,35 @@ struct GameSession::Impl {
             }
             if (name.starts_with("shader_set_uniform_")) {
                 set_shader_uniform_values(args);
+#if REGML_GLMODERN
+                if (this->canvas.gpu_target() && active_shader >= 0 && !args.empty()) {
+                    const auto handle = number(args[0]);
+                    if (const auto found = shader_uniforms.find(handle);
+                        found != shader_uniforms.end() && !found->second.sampler &&
+                        found->second.shader == active_shader) {
+                        if (name.starts_with("shader_set_uniform_i"))
+                            glmodern::gl_gpu_shader_set_uniform_i(active_shader, found->second.name,
+                                                                  found->second.values);
+                        else
+                            glmodern::gl_gpu_shader_set_uniform_f(active_shader, found->second.name,
+                                                                  found->second.values);
+                    }
+                }
+#elif REGML_GX2
+                if (this->canvas.gpu_target() && active_shader >= 0 && !args.empty()) {
+                    const auto handle = number(args[0]);
+                    if (const auto found = shader_uniforms.find(handle);
+                        found != shader_uniforms.end() && !found->second.sampler &&
+                        found->second.shader == active_shader) {
+                        if (name.starts_with("shader_set_uniform_i"))
+                            gx2::gx2_gpu_shader_set_uniform_i(active_shader, found->second.name,
+                                                              found->second.values);
+                        else
+                            gx2::gx2_gpu_shader_set_uniform_f(active_shader, found->second.name,
+                                                              found->second.values);
+                    }
+                }
+#endif
                 return std::monostate{};
             }
             if (name == "texture_set_stage") {
@@ -12692,10 +12808,66 @@ struct GameSession::Impl {
                     const auto uniform = shader_uniforms.find(sampler);
                     if (uniform != shader_uniforms.end() && uniform->second.sampler && texture >= 0 &&
                         (sprite_textures.contains(texture) || (texture_surfaces.contains(texture) &&
-                                                               surface_exists(texture_surfaces.at(texture)))))
+                                                               surface_exists(texture_surfaces.at(texture))))) {
                         shader_texture_stages[sampler] = texture;
-                    else
+#if REGML_GLMODERN
+                        if (this->canvas.gpu_target() && active_shader >= 0 &&
+                            uniform->second.shader == active_shader) {
+                            if (const auto spr_it = sprite_textures.find(texture);
+                                spr_it != sprite_textures.end()) {
+                                const auto &[spr_id, frame_idx] = spr_it->second;
+                                const std::uint64_t key =
+                                    assets.ensure_sprite_gpu_texture(spr_id, frame_idx);
+                                if (key != 0) {
+                                    glmodern::gl_gpu_shader_bind_texture_stage(
+                                        active_shader, uniform->second.name, key, {}, 0, 0, 0);
+                                }
+                            } else if (const auto surf_it = texture_surfaces.find(texture);
+                                       surf_it != texture_surfaces.end()) {
+                                const int surf_id = surf_it->second;
+                                const Canvas *surf = surf_id == 0
+                                                         ? &this->canvas
+                                                         : (surfaces.contains(surf_id)
+                                                                ? &surfaces.at(surf_id)
+                                                                : nullptr);
+                                if (surf) {
+                                    glmodern::gl_gpu_shader_bind_texture_stage(
+                                        active_shader, uniform->second.name, 0, {}, 0, 0,
+                                        surf->gpu_surface_id());
+                                }
+                            }
+                        }
+#elif REGML_GX2
+                        if (this->canvas.gpu_target() && active_shader >= 0 &&
+                            uniform->second.shader == active_shader) {
+                            if (const auto spr_it = sprite_textures.find(texture);
+                                spr_it != sprite_textures.end()) {
+                                const auto &[spr_id, frame_idx] = spr_it->second;
+                                const std::uint64_t key =
+                                    assets.ensure_sprite_gpu_texture(spr_id, frame_idx);
+                                if (key != 0) {
+                                    gx2::gx2_gpu_shader_bind_texture_stage(
+                                        active_shader, uniform->second.name, key, {}, 0, 0, 0);
+                                }
+                            } else if (const auto surf_it = texture_surfaces.find(texture);
+                                       surf_it != texture_surfaces.end()) {
+                                const int surf_id = surf_it->second;
+                                const Canvas *surf = surf_id == 0
+                                                         ? &this->canvas
+                                                         : (surfaces.contains(surf_id)
+                                                                ? &surfaces.at(surf_id)
+                                                                : nullptr);
+                                if (surf) {
+                                    gx2::gx2_gpu_shader_bind_texture_stage(
+                                        active_shader, uniform->second.name, 0, {}, 0, 0,
+                                        surf->gpu_surface_id());
+                                }
+                            }
+                        }
+#endif
+                    } else {
                         shader_texture_stages.erase(sampler);
+                    }
                 }
                 return std::monostate{};
             }
@@ -12745,19 +12917,6 @@ struct GameSession::Impl {
     }
     void tick(const KeyboardState &input, const KeyboardState &edges) {
         using ProfileClock = std::chrono::steady_clock;
-        const auto instance_motion_paused = [](const Instance &instance) {
-            const auto paused = instance.vars.find("paused");
-            if (paused == instance.vars.end())
-                return false;
-            const auto &value = paused->second;
-            if (const auto *integer = std::get_if<std::int32_t>(&value))
-                return *integer != 0;
-            if (const auto *real = std::get_if<double>(&value))
-                return *real != 0;
-            if (const auto *boolean = std::get_if<bool>(&value))
-                return *boolean;
-            return false;
-        };
         const auto profile_start = profile_tick_timing ? ProfileClock::now() : ProfileClock::time_point{};
         auto draw_start = ProfileClock::time_point{};
         last_logic_ms = last_draw_ms = 0;
@@ -12837,7 +12996,7 @@ struct GameSession::Impl {
             const auto &snapshot = frame_instances;
             allocation_stage = "step and alarm events";
             for (auto &i : snapshot) {
-                if (!i->alive || i->deactivated || instance_motion_paused(*i))
+                if (!i->alive || i->deactivated)
                     continue;
                 event(i, 3, 1);
                 if (i->alive) {
@@ -12846,7 +13005,7 @@ struct GameSession::Impl {
                 }
             }
             for (auto &i : snapshot)
-                if (i->alive && !i->deactivated && !instance_motion_paused(*i))
+                if (i->alive && !i->deactivated)
                     for (int a = 0; a < 12; ++a) {
                         auto &v = i->vars.at(alarm_names[static_cast<std::size_t>(a)]);
                         const auto timer = number(v);
@@ -12857,16 +13016,12 @@ struct GameSession::Impl {
                         }
                     }
             for (auto &i : snapshot) {
-                if (i->deactivated)
-                    continue;
-                if (!i->alive || instance_motion_paused(*i))
+                if (!i->alive || i->deactivated)
                     continue;
                 event(i, 3, 0);
             }
             for (auto &i : snapshot)
                 if (i->alive && !i->deactivated) {
-                    if (instance_motion_paused(*i))
-                        continue;
                     const double spatial_x_before = value_number(i->vars.at("x"));
                     const double spatial_y_before = value_number(i->vars.at("y"));
                     double h = value_number(i->vars.at("hspeed")), v = value_number(i->vars.at("vspeed"));
@@ -13116,9 +13271,7 @@ struct GameSession::Impl {
             }
             allocation_stage = "end-step events";
             for (const auto &i : snapshot) {
-                if (i->deactivated)
-                    continue;
-                if (!i->alive || instance_motion_paused(*i))
+                if (!i->alive || i->deactivated)
                     continue;
                 event(i, 3, 2);
             }
@@ -13215,7 +13368,7 @@ struct GameSession::Impl {
                 last_logic_ms = std::chrono::duration<double, std::milli>(draw_start - profile_start).count();
             }
             const auto clear_color = rooms.at(static_cast<std::size_t>(current_room)).color;
-            bind_gx2_target(canvas);
+            bind_gpu_target(canvas);
             canvas.clear(clear_color);
             if (number(engine.at("view_enabled")) != 0 && number(engine.at("view_visible[0]")) != 0) {
                 const auto w = value_number(engine.at("view_wview[0]")),
@@ -13258,7 +13411,7 @@ struct GameSession::Impl {
                     event(i, event_draw, event_draw_pre);
             if (app_surface_id != 0 && surfaces.contains(app_surface_id)) {
                 surface_target = app_surface_id;
-                bind_gx2_target(surfaces.at(app_surface_id));
+                bind_gpu_target(surfaces.at(app_surface_id));
                 surfaces.at(app_surface_id).clear(clear_color);
             }
             allocation_stage = "draw begin events";
@@ -13762,7 +13915,7 @@ struct GameSession::Impl {
             if (app_surface_id != 0) {
                 surface_target = 0;
                 surface_target_stack.clear();
-                bind_gx2_target(canvas);
+                bind_gpu_target(canvas);
                 if (application_surface_draw_enabled && surfaces.contains(app_surface_id))
                     canvas.draw_surface(surfaces.at(app_surface_id), 0, 0, 1, 1, 0, 0xffffff, 1.0);
             }
@@ -13857,9 +14010,17 @@ void GameSession::tick(const KeyboardState &h, const KeyboardState &p) {
         const auto save_directory = impl_->save_dir;
         const auto profile = impl_->profile_tick_timing;
         const auto gamepad = impl_->gamepad;
-#if REGML_GX2
-        gx2::gx2_gpu_flush();
-        gx2::gx2_gpu_presented();
+        const bool was_gpu = impl_->canvas.gpu_target();
+#if REGML_GLMODERN
+        if (was_gpu) {
+            glmodern::gl_gpu_flush();
+            glmodern::gl_gpu_presented();
+        }
+#elif REGML_GX2
+        if (was_gpu) {
+            gx2::gx2_gpu_flush();
+            gx2::gx2_gpu_presented();
+        }
 #endif
         std::unique_ptr<Impl> old;
         {
@@ -13872,8 +14033,14 @@ void GameSession::tick(const KeyboardState &h, const KeyboardState &p) {
         auto next = std::make_unique<Impl>(path, seed, save_directory, gamepad);
         next->profile_tick_timing = profile;
         next->canvas.profile_text(profile);
-#if REGML_GX2
-        next->canvas.gpu_target(true);
+#if REGML_GLMODERN
+        if (was_gpu)
+            next->canvas.gpu_target(true);
+#elif REGML_GX2
+        if (was_gpu)
+            next->canvas.gpu_target(true);
+#else
+        (void)was_gpu;
 #endif
         {
 #if !REGML_PS2
