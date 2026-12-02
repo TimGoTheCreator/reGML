@@ -59,8 +59,10 @@ public:
     // 24 MB cap on Wii U for MEM2 heap limits
 #if REGML_WIIU
     static constexpr std::size_t DEFAULT_BUDGET = 64 * 1024 * 1024;
-#else
+#elif REGML_LOW_MEMORY
     static constexpr std::size_t DEFAULT_BUDGET = 128 * 1024 * 1024;
+#else
+    static constexpr std::size_t DEFAULT_BUDGET = 512 * 1024 * 1024;
 #endif
 
     explicit TextureCache(std::size_t budget = DEFAULT_BUDGET) noexcept

@@ -56,7 +56,7 @@ public:
     void set_alpha_test(bool enabled, float ref = 0.0f);
     void set_color_mask(bool r, bool g, bool b, bool a);
 
-    void set_shader(Shader *shader) noexcept { custom_shader_ = shader; }
+    void set_shader(Shader *shader);
     [[nodiscard]] Shader *shader() const noexcept { return custom_shader_ ? custom_shader_ : default_shader_.get(); }
 
     [[nodiscard]] std::size_t quad_count() const noexcept { return quad_count_; }

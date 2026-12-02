@@ -263,6 +263,25 @@ void SpriteBatcher::set_projection(const Mat4 &projection) {
     }
 }
 
+void SpriteBatcher::set_shader(Shader *shader) {
+    if (custom_shader_ == shader) {
+        return;
+    }
+    if (in_begin_) {
+        flush();
+    }
+    custom_shader_ = shader;
+    last_use_texture_ = -1;
+    if (in_begin_) {
+        Shader &sh = active_shader();
+        sh.bind();
+        sh.set_mat4("u_projection", projection_);
+        sh.set_int("u_texture", 0);
+        sh.set_int("u_alpha_test", alpha_test_enabled_ ? 1 : 0);
+        sh.set_float("u_alpha_ref", alpha_test_ref_);
+    }
+}
+
 void SpriteBatcher::draw_quad(std::uint32_t texture_id,
                               float x,
                               float y,

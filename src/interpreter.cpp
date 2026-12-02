@@ -273,6 +273,59 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
                         push(false);
                     break;
                 }
+                if (ins.opcode() == Opcode::cmp && (value_is_string(left) || value_is_string(right))) {
+                    if (value_is_string(left) && value_is_string(right)) {
+                        const auto a = value_string_view(left);
+                        const auto b = value_string_view(right);
+                        bool res = false;
+                        switch (ins.comparison()) {
+                        case 1: res = a < b; break;
+                        case 2: res = a <= b; break;
+                        case 3: res = a == b; break;
+                        case 4: res = a != b; break;
+                        case 5: res = a >= b; break;
+                        case 6: res = a > b; break;
+                        default: throw Error(ErrorKind::malformed, "unknown comparison kind", absolute);
+                        }
+                        push(res);
+                        break;
+                    }
+                    auto try_parse_real = [](std::string_view sv, double &out) noexcept -> bool {
+                        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
+                            sv.remove_prefix(1);
+                        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n'))
+                            sv.remove_suffix(1);
+                        if (sv.empty())
+                            return false;
+                        std::string s(sv);
+                        char *end = nullptr;
+                        out = std::strtod(s.c_str(), &end);
+                        return end == s.c_str() + s.size() && std::isfinite(out);
+                    };
+                    double a = 0.0, b = 0.0;
+                    bool ok = true;
+                    if (value_is_string(left))
+                        ok = try_parse_real(value_string_view(left), a);
+                    else
+                        a = value_number(left);
+                    if (ok) {
+                        if (value_is_string(right))
+                            ok = try_parse_real(value_string_view(right), b);
+                        else
+                            b = value_number(right);
+                    }
+                    if (!ok) {
+                        if (ins.comparison() == 3)
+                            push(false);
+                        else if (ins.comparison() == 4)
+                            push(true);
+                        else
+                            push(false);
+                    } else {
+                        push(compare(a, b, ins.comparison(), absolute));
+                    }
+                    break;
+                }
                 const auto a = value_number(left);
                 const auto b = value_number(right);
                 if (ins.opcode() == Opcode::cmp)

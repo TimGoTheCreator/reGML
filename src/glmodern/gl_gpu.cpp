@@ -426,6 +426,9 @@ void gl_gpu_image(std::span<const std::uint32_t> pixels,
 
     if (dw == 0.0 && dh == 0.0) {
         if (key != 0 && s_texture_cache.get(key) == 0 && !pixels.empty()) {
+            if (s_batcher.is_active() && s_batcher.quad_count() > 0) {
+                s_batcher.flush();
+            }
             const auto converted = extract_rgba();
             s_texture_cache.get_or_upload(key, converted, width, height, false);
         }
@@ -475,6 +478,9 @@ void gl_gpu_image(std::span<const std::uint32_t> pixels,
     if (key != 0) {
         GLuint tex_id = s_texture_cache.get(key);
         if (tex_id == 0 && !pixels.empty()) {
+            if (s_batcher.is_active() && s_batcher.quad_count() > 0) {
+                s_batcher.flush();
+            }
             const auto converted = extract_rgba();
             tex_id = s_texture_cache.get_or_upload(key, converted, width, height, false);
         }
@@ -863,8 +869,6 @@ bool gl_gpu_shader_is_compiled(int id) {
 }
 
 void gl_gpu_shader_set(int id) {
-    if (s_batcher.is_active())
-        s_batcher.flush();
     Shader *shader = id >= 0 ? s_gml_shaders.get(id) : nullptr;
     s_batcher.set_shader(shader);
     if (shader) {

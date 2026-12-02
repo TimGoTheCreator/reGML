@@ -2123,6 +2123,10 @@ struct GameSession::Impl {
                     layer.tile_set = tileset;
                     layer.tilemap_width = static_cast<int>(columns);
                     layer.tilemap_height = static_cast<int>(rows);
+                    if (const auto default_source = assets.background_tile_source(tileset, 1)) {
+                        layer.tile_width = default_source->width;
+                        layer.tile_height = default_source->height;
+                    }
                     const auto cell_count = static_cast<std::uint64_t>(columns) * rows;
                     if (cell_count > 1'000'000)
                         throw Error(ErrorKind::malformed, "room tilemap cell limit", layer_data_offset);
@@ -3739,7 +3743,7 @@ struct GameSession::Impl {
                 ++event_budget;
                 // Check the runaway-event budget in batches to keep the guard
                 // cheaper in the opcode loop. Overshoot is bounded to 63 ops.
-                if ((event_budget & 63U) == 0 && event_budget > 2'000'000)
+                if ((event_budget & 63U) == 0 && event_budget > 20'000'000)
                     throw Error(ErrorKind::vm, "event instruction budget exhausted", program.origin + pc);
                 ++executed_in_code;
 #if REGML_PS2
@@ -3924,10 +3928,10 @@ struct GameSession::Impl {
                         const auto &spr = assets.sprite(id);
                         if (name == "sprite_width")
                             return static_cast<double>(spr.width) *
-                                   std::fabs(value_number(found->vars.at("image_xscale")));
+                                   value_number(found->vars.at("image_xscale"));
                         if (name == "sprite_height")
                             return static_cast<double>(spr.height) *
-                                   std::fabs(value_number(found->vars.at("image_yscale")));
+                                   value_number(found->vars.at("image_yscale"));
                         if (name == "sprite_xoffset")
                             return static_cast<double>(spr.ox) *
                                    value_number(found->vars.at("image_xscale"));
@@ -4355,7 +4359,37 @@ struct GameSession::Impl {
                         break;
                     }
                     if (opcode == Opcode::cmp && (value_is_string(left) || value_is_string(right))) {
-                        push(ins.comparison() == 4);
+                        const auto is_numeric = [](const Value &value) {
+                            return std::holds_alternative<std::int32_t>(value) ||
+                                   std::holds_alternative<double>(value) ||
+                                   std::holds_alternative<bool>(value);
+                        };
+                        auto try_parse_real = [](std::string_view sv, double &out) noexcept -> bool {
+                            while (!sv.empty() &&
+                                   (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' ||
+                                    sv.front() == '\n'))
+                                sv.remove_prefix(1);
+                            while (!sv.empty() &&
+                                   (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' ||
+                                    sv.back() == '\n'))
+                                sv.remove_suffix(1);
+                            if (sv.empty())
+                                return false;
+                            std::string s(sv);
+                            char *end = nullptr;
+                            out = std::strtod(s.c_str(), &end);
+                            return end == s.c_str() + s.size() && std::isfinite(out);
+                        };
+                        const Value &str_val = value_is_string(left) ? left : right;
+                        const Value &other_val = value_is_string(left) ? right : left;
+                        double parsed = 0.0;
+                        if (is_numeric(other_val) && try_parse_real(value_string_view(str_val), parsed)) {
+                            const double a = value_is_string(left) ? parsed : value_number(left);
+                            const double b = value_is_string(right) ? parsed : value_number(right);
+                            push(compare_numbers(a, b, ins.comparison(), comparison_epsilon));
+                        } else {
+                            push(ins.comparison() == 4);
+                        }
                         break;
                     }
                     if (opcode == Opcode::cmp && (ins.comparison() == 3 || ins.comparison() == 4)) {
@@ -4510,7 +4544,7 @@ struct GameSession::Impl {
                 case Opcode::ret:
                     return pop();
                 case Opcode::exit:
-                    return std::monostate{};
+                    return std::int32_t{0};
                 case Opcode::branch:
                     next = ins.branch_target_value();
                     break;
@@ -4729,6 +4763,10 @@ struct GameSession::Impl {
                     } else if (sub == -8 || sub == -9) {
                         // The VM owns array values through reference-counted ArrayPtr values, so
                         // savearef/restorearef's temporary GC roots need no extra bookkeeping.
+                    } else if (sub == -10) {
+                        const Value value = pop();
+                        push(value);
+                        push(std::holds_alternative<std::monostate>(value));
                     } else
                         throw Error(ErrorKind::unsupported,
                                     "native extended opcode pending: " + std::to_string(sub));
@@ -6296,10 +6334,8 @@ struct GameSession::Impl {
                         append_names((*callable)->properties->variables);
                 } else if (value_is_string(args[0]) && value_text(args[0]) == "global") {
                     append_names(globals);
-                } else {
-                    const int id = number(args[0]);
-                    if (const auto instance = find_alive_instance_by_id(id))
-                        append_names(instance->vars);
+                } else if (const auto *instance = first_target_for_variable(number(args[0]), self, other)) {
+                    append_names(instance->vars);
                 }
                 std::sort(names.begin(), names.end());
                 ArrayPtr result(new ArrayValue);
@@ -6454,15 +6490,12 @@ struct GameSession::Impl {
                 const int index = number(args[1]);
                 if (!array || !*array || index < 0 || index >= 32000 * 32000)
                     throw Error(ErrorKind::vm, "array_set received an invalid array or index");
-                ArrayPtr result = *array;
-                if (result.use_count() > 1)
-                    result = ArrayPtr(new ArrayValue(**array));
-                result->elements[index] = args[2];
+                (*array)->elements[index] = args[2];
                 const int row = index / 32000;
                 const int col = index % 32000;
-                auto &length = result->row_lengths[row];
+                auto &length = (*array)->row_lengths[row];
                 length = std::max<std::int32_t>(length, static_cast<std::int32_t>(col + 1));
-                return result;
+                return std::monostate{};
             }
             if (name == "array_push") {
                 if (args.size() < 2)
@@ -6914,18 +6947,18 @@ struct GameSession::Impl {
             if (name == "variable_global_exists")
                 return globals.contains(text(0));
             if (name == "variable_instance_exists") {
-                const auto &found = targets(static_cast<int>(n(0)), self, other);
-                return !found.empty() && found[0]->vars.contains(text(1));
+                const auto *found = first_target_for_variable(static_cast<int>(n(0)), self, other);
+                return found && found->vars.contains(text(1));
             }
             if (name == "variable_instance_get") {
-                const auto found = first_target(static_cast<int>(n(0)), self, other);
+                const auto *found = first_target_for_variable(static_cast<int>(n(0)), self, other);
                 if (!found)
                     return std::monostate{};
                 const auto variable = found->vars.find(text(1));
                 return variable == found->vars.end() ? Value{std::monostate{}} : variable->second;
             }
             if (name == "variable_instance_set") {
-                const auto found = first_target(static_cast<int>(n(0)), self, other);
+                auto *found = first_target_for_variable(static_cast<int>(n(0)), self, other);
                 if (found) {
                     const auto variable_name = text(1);
                     found->vars[variable_name] = args[2];
@@ -8137,10 +8170,13 @@ struct GameSession::Impl {
                 return std::monostate{};
             }
             if (name == "randomize" || name == "randomise") {
+                const auto seed = fixed_seed
+                    ? *fixed_seed
+                    : static_cast<std::uint32_t>(
+                          std::chrono::steady_clock::now().time_since_epoch().count());
                 if (!fixed_seed)
-                    random.seed(static_cast<std::uint32_t>(
-                        std::chrono::steady_clock::now().time_since_epoch().count()));
-                return std::monostate{};
+                    random.seed(seed);
+                return static_cast<double>(seed);
             }
             if (name == "random_set_seed") {
                 const auto seed = static_cast<std::uint32_t>(number(args[0]));
@@ -10355,7 +10391,7 @@ struct GameSession::Impl {
                     draw(*source);
                 return std::monostate{};
             }
-            if (name == "draw_surface" || name == "draw_surface_ext") {
+            if (name == "draw_surface" || name == "draw_surface_ext" || name == "draw_surface_stretched") {
                 const int raw_id = static_cast<int>(n(0));
                 const int id = (raw_id == 0 && app_surface_id != 0) ? app_surface_id : raw_id;
                 const Canvas *source = nullptr;
@@ -10366,12 +10402,17 @@ struct GameSession::Impl {
                 if (!source)
                     return std::monostate{};
                 const bool extended = name == "draw_surface_ext";
+                const bool stretched = name == "draw_surface_stretched";
                 auto &target = current_canvas();
                 const auto draw = [&](const Canvas &source_canvas) {
                     const auto [x, y] = assets.transform_point(n(1), n(2));
+                    const double sx = stretched ? (source_canvas.width() ? n(3) / source_canvas.width() : 1.0)
+                                                : (extended ? n(3) : 1.0);
+                    const double sy = stretched ? (source_canvas.height() ? n(4) / source_canvas.height() : 1.0)
+                                                : (extended ? n(4) : 1.0);
                     target.draw_surface(source_canvas, x, y,
-                                        (extended ? n(3) : 1) * assets.view_scale_x(),
-                                        (extended ? n(4) : 1) * assets.view_scale_y(), extended ? n(5) : 0,
+                                        sx * assets.view_scale_x(),
+                                        sy * assets.view_scale_y(), extended ? n(5) : 0,
                                         extended ? static_cast<unsigned>(n(6)) : 0xffffff,
                                         extended ? n(7) : 1);
                 };
@@ -10382,7 +10423,8 @@ struct GameSession::Impl {
                     draw(*source);
                 return std::monostate{};
             }
-            if (name == "draw_surface_tiled_ext") {
+            if (name == "draw_surface_tiled" || name == "draw_surface_tiled_ext") {
+                const bool extended = name == "draw_surface_tiled_ext";
                 const int id = static_cast<int>(n(0));
                 const Canvas *source_ptr = nullptr;
                 if (id == 0)
@@ -10392,7 +10434,8 @@ struct GameSession::Impl {
                 if (!source_ptr)
                     return std::monostate{};
                 auto &target = current_canvas();
-                const double sx = n(3) * assets.view_scale_x(), sy = n(4) * assets.view_scale_y();
+                const double sx = (extended ? n(3) : 1) * assets.view_scale_x();
+                const double sy = (extended ? n(4) : 1) * assets.view_scale_y();
                 const double tile_width = source_ptr->width() * std::fabs(sx);
                 const double tile_height = source_ptr->height() * std::fabs(sy);
                 if (!std::isfinite(tile_width + tile_height) || tile_width <= 0 || tile_height <= 0)
@@ -10404,11 +10447,12 @@ struct GameSession::Impl {
                 const double rows = std::ceil((target.logical_height() - start_y) / tile_height);
                 if (columns > 0 && rows > 0 && columns * rows > 1'000'000)
                     throw Error(ErrorKind::vm, "tiled surface draw limit exceeded");
+                const unsigned col = extended ? static_cast<unsigned>(n(5)) : 0xffffff;
+                const double alpha = extended ? n(6) : 1;
                 const auto draw_tiles = [&](const Canvas &source) {
                     for (double tile_y = start_y; tile_y < target.logical_height(); tile_y += tile_height)
                         for (double tile_x = start_x; tile_x < target.logical_width(); tile_x += tile_width)
-                            target.draw_surface(source, tile_x, tile_y, sx, sy, 0,
-                                                static_cast<unsigned>(n(5)), n(6));
+                            target.draw_surface(source, tile_x, tile_y, sx, sy, 0, col, alpha);
                 };
                 if (&target == source_ptr && !target.gpu_target()) {
                     const Canvas source_copy = *source_ptr;
@@ -10844,12 +10888,17 @@ struct GameSession::Impl {
                                                 n(10));
                 return std::monostate{};
             }
-            if (name == "draw_sprite_tiled_ext") {
+            if (name == "draw_sprite_tiled" || name == "draw_sprite_tiled_ext") {
                 const int sprite = static_cast<int>(n(0));
                 if (!assets.sprite_exists(sprite))
                     return std::monostate{};
+                const bool extended = name == "draw_sprite_tiled_ext";
                 const auto &info = assets.sprite(sprite);
-                const double frame_index = n(1), x = n(2), y = n(3), sx = n(4), sy = n(5);
+                const double frame_index = n(1) < 0 ? value_number(self->vars.at("image_index")) : n(1);
+                const double x = n(2), y = n(3);
+                const double sx = extended ? n(4) : 1.0, sy = extended ? n(5) : 1.0;
+                const unsigned col = extended ? static_cast<unsigned>(n(6)) : 0xffffff;
+                const double alpha = extended ? n(7) : draw_alpha;
                 const double tile_width = info.width * std::fabs(sx);
                 const double tile_height = info.height * std::fabs(sy);
                 if (!std::isfinite(tile_width + tile_height + x + y) || tile_width <= 0 || tile_height <= 0)
@@ -10870,7 +10919,7 @@ struct GameSession::Impl {
                 for (double tile_y = start_y; tile_y < max_y; tile_y += tile_height)
                     for (double tile_x = start_x; tile_x < max_x; tile_x += tile_width)
                         assets.draw_sprite(current_canvas(), sprite, frame_index, tile_x, tile_y, sx, sy, 0,
-                                           static_cast<unsigned>(n(6)), n(7));
+                                           col, alpha);
                 return std::monostate{};
             }
             if (name == "draw_sprite") {
