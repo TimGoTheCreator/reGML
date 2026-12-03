@@ -1174,7 +1174,7 @@ GameAssets::Page &GameAssets::load_page(int id) {
         }
     }
 #endif
-#if REGML_WII || REGML_LOW_MEMORY
+#if REGML_WII || REGML_WIIU || REGML_LOW_MEMORY
     try {
 #endif
     png_image image{};
@@ -1363,7 +1363,7 @@ GameAssets::Page &GameAssets::load_page(int id) {
     page.last_used = ++page_cache_clock_;
     page_cache_bytes_ += allocation_bytes;
     return page;
-#if REGML_WII || REGML_LOW_MEMORY
+#if REGML_WII || REGML_WIIU || REGML_LOW_MEMORY
     } catch (const std::bad_alloc &) {
         evict_cpu_caches();
         return page;
@@ -2048,19 +2048,23 @@ void GameAssets::blit(Canvas &canvas,
         glmodern::gl_gpu_image(page.pixels, page.width, source_x, source_y, r.w, r.h, x, y, r.tw * sx, r.th * sy,
                               angle, tint, alpha, key);
 #elif REGML_GX2
+        if (gx2::gx2_gpu_cached_image(r.w, r.h, x, y, r.tw * sx, r.th * sy, angle, tint, alpha, key))
+            return;
         if (r.page >= 0 && static_cast<std::size_t>(r.page) < pages_.size()) {
             const auto page_key = (static_cast<std::uint64_t>(cache_generation_) << 32) |
                                   (static_cast<std::uint32_t>(r.page) + 1U);
-            int page_w = pages_[static_cast<std::size_t>(r.page)].width;
-            int page_h = pages_[static_cast<std::size_t>(r.page)].height;
-            bool cached = gx2::gx2_gpu_has_cached_image(page_key);
-            if (!cached || page_w <= 0 || page_h <= 0) {
-                const auto &page = load_page(r.page);
-                page_w = page.width;
-                page_h = page.height;
-                if (page_w > 0 && page_h > 0 && !page.pixels.empty()) {
-                    gx2::gx2_gpu_preload_image(page.pixels, page.width, 0, 0, page_w, page_h, page_key);
-                    cached = true;
+            int page_w = 0, page_h = 0;
+            bool cached = gx2::gx2_gpu_has_cached_image(page_key) && page_dimensions(r.page, page_w, page_h);
+            if (!cached) {
+                const bool have_dims = page_dimensions(r.page, page_w, page_h);
+                if (!have_dims || (page_w <= 1024 && page_h <= 1024)) {
+                    const auto &page = load_page(r.page);
+                    page_w = page.width;
+                    page_h = page.height;
+                    if (page_w > 0 && page_h > 0 && !page.pixels.empty()) {
+                        gx2::gx2_gpu_preload_image(page.pixels, page.width, 0, 0, page_w, page_h, page_key);
+                        cached = gx2::gx2_gpu_has_cached_image(page_key);
+                    }
                 }
             }
             if (page_w > 0 && page_h > 0 && cached) {
@@ -2076,11 +2080,11 @@ void GameAssets::blit(Canvas &canvas,
                 }
             }
         }
-        if (gx2::gx2_gpu_cached_image(r.w, r.h, x, y, r.tw * sx, r.th * sy, angle, tint, alpha, key))
-            return;
         const auto &page = region_pixels(r, source_x, source_y);
-        gx2::gx2_gpu_image(page.pixels, page.width, source_x, source_y, r.w, r.h, x, y, r.tw * sx, r.th * sy,
-                           angle, tint, alpha, key);
+        if (!page.pixels.empty()) {
+            gx2::gx2_gpu_image(page.pixels, page.width, source_x, source_y, r.w, r.h, x, y, r.tw * sx, r.th * sy,
+                               angle, tint, alpha, key);
+        }
 #endif
         return;
     }

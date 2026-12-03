@@ -2057,10 +2057,12 @@ struct GameSession::Impl {
             room.instances.push_back(placement);
         }
         constexpr std::size_t layer_list_offset = 88;
+        const bool has_layer_effects =
+            package.find_chunk("FEDS") != nullptr || package.find_chunk("FEAT") != nullptr;
         if (room.has_layers && r.u32(layer_list_offset)) {
             std::unordered_map<int, int> instance_layers;
             for (const auto layer_offset : list(r.u32(layer_list_offset), *ro)) {
-                const auto header = record(layer_offset, *ro, 56);
+                const auto header = record(layer_offset, *ro, has_layer_effects ? 56 : 36);
                 RoomLayer layer;
                 layer.name = package.string_pointer(header.u32(0));
                 layer.id = static_cast<int>(header.u32(4));
@@ -2073,13 +2075,16 @@ struct GameSession::Impl {
                 layer.hspeed = regml::bit_cast<float>(header.u32(24));
                 layer.vspeed = regml::bit_cast<float>(header.u32(28));
                 layer.visible = header.u32(32) != 0;
-                const auto effect_count = header.u32(44);
-                if (effect_count > 4096)
-                    throw Error(ErrorKind::malformed, "room layer effect property limit", layer_offset + 44);
-                const auto layer_data_offset =
-                    layer_offset + 48 + static_cast<std::size_t>(effect_count) * 12;
-                if (effect_count)
-                    (void)record(layer_offset + 48, *ro, static_cast<std::size_t>(effect_count) * 12);
+                std::size_t layer_data_offset = layer_offset + 36;
+                if (has_layer_effects) {
+                    const auto effect_count = header.u32(44);
+                    if (effect_count > 4096)
+                        throw Error(ErrorKind::malformed, "room layer effect property limit",
+                                    layer_offset + 44);
+                    layer_data_offset = layer_offset + 48 + static_cast<std::size_t>(effect_count) * 12;
+                    if (effect_count)
+                        (void)record(layer_offset + 48, *ro, static_cast<std::size_t>(effect_count) * 12);
+                }
                 if (layer.type == 2) {
                     const auto data = record(layer_data_offset, *ro, 4);
                     const auto count = data.u32(0);
@@ -6794,23 +6799,19 @@ struct GameSession::Impl {
                                               : std::tolower(static_cast<unsigned char>(c)));
                 return str;
             }
-            if (name == "string_digits") {
+            if (name == "string_digits" || name == "string_letters" || name == "string_lettersdigits") {
+                const bool keep_digits = name != "string_letters";
+                const bool keep_letters = name != "string_digits";
                 std::string result;
                 const auto source = text(0);
                 result.reserve(source.size());
-                for (const unsigned char character : source)
-                    if (character >= '0' && character <= '9')
+                for (const unsigned char character : source) {
+                    const bool is_digit = character >= '0' && character <= '9';
+                    const bool is_letter =
+                        (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z');
+                    if ((keep_digits && is_digit) || (keep_letters && is_letter))
                         result.push_back(static_cast<char>(character));
-                return result;
-            }
-            if (name == "string_lettersdigits") {
-                std::string result;
-                const auto source = text(0);
-                result.reserve(source.size());
-                for (const unsigned char character : source)
-                    if ((character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z') ||
-                        (character >= '0' && character <= '9'))
-                        result.push_back(static_cast<char>(character));
+                }
                 return result;
             }
             if (name == "string_starts_with")
@@ -8821,12 +8822,21 @@ struct GameSession::Impl {
                 return name == "texture_get_width" ? (texel_width > 0 ? 1.0 / texel_width : 0.0)
                                                    : (texel_height > 0 ? 1.0 / texel_height : 0.0);
             }
-            if (name == "gpu_set_texrepeat" || name == "gpu_set_tex_repeat") {
-                gpu_texture_repeat = args.empty() || n(0) != 0;
+            if (name == "gpu_set_texrepeat" || name == "gpu_set_tex_repeat" || name == "gpu_set_texrepeat_ext" ||
+                name == "gpu_set_tex_repeat_ext") {
+                const std::size_t val_idx = name.ends_with("_ext") ? 1 : 0;
+                gpu_texture_repeat = args.size() <= val_idx || n(val_idx) != 0;
                 return std::monostate{};
             }
-            if (name == "gpu_get_texrepeat" || name == "gpu_get_tex_repeat")
+            if (name == "gpu_get_texrepeat" || name == "gpu_get_tex_repeat" || name == "gpu_get_texrepeat_ext" ||
+                name == "gpu_get_tex_repeat_ext")
                 return gpu_texture_repeat;
+            if (name == "gpu_set_texfilter" || name == "gpu_set_tex_filter" || name == "gpu_set_texfilter_ext" ||
+                name == "gpu_set_tex_filter_ext")
+                return std::monostate{};
+            if (name == "gpu_get_texfilter" || name == "gpu_get_tex_filter" || name == "gpu_get_texfilter_ext" ||
+                name == "gpu_get_tex_filter_ext")
+                return false;
             return std::nullopt;
         };
         if (auto handled = dispatch_builtin(5, dispatch_builtins_5))

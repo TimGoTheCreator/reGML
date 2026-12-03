@@ -24,7 +24,7 @@
 namespace regml::gx2 {
 namespace {
 
-constexpr std::size_t TEXTURE_CACHE_BUDGET_BYTES = 512u * 1024u * 1024u;
+constexpr std::size_t TEXTURE_CACHE_BUDGET_BYTES = 256u * 1024u * 1024u;
 constexpr int CIRCLE_SEGMENTS = 96;
 constexpr double PI = 3.14159265358979323846;
 
@@ -362,7 +362,19 @@ CachedTexture *upload_texture(std::uint64_t key,
     }
 
     entry->pixels = static_cast<std::uint8_t *>(memalign(align, alloc_size));
-    if (!entry->pixels) return nullptr;
+    if (!entry->pixels) {
+        s_batcher.flush();
+        GX2DrawDone();
+        s_retired_transient_textures.clear();
+        for (auto it = s_texture_cache.begin(); it != s_texture_cache.end();) {
+            s_batcher.forget_texture(&it->second->tex);
+            s_cache_bytes -= std::min(s_cache_bytes, it->second->byte_size);
+            it = s_texture_cache.erase(it);
+        }
+        entry->pixels = static_cast<std::uint8_t *>(memalign(align, alloc_size));
+        if (!entry->pixels)
+            return nullptr;
+    }
     entry->byte_size = alloc_size;
 
     const std::uint32_t pitch = tex.surface.pitch;

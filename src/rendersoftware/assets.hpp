@@ -277,8 +277,8 @@ class GameAssets {
     // Wii U has enough memory to retain large decoded texture pages. A tiny
     // low-memory cache repeatedly inflates the same font atlas once per glyph
     // during transformed text draws, stalling transitions for seconds.
-    static constexpr std::size_t page_cache_limit_ = 96ULL * 1024 * 1024;
-    static constexpr std::size_t region_cache_limit_ = 16ULL * 1024 * 1024;
+    static constexpr std::size_t page_cache_limit_ = 32ULL * 1024 * 1024;
+    static constexpr std::size_t region_cache_limit_ = 8ULL * 1024 * 1024;
 #elif REGML_LOW_MEMORY
     static constexpr std::size_t page_cache_limit_ = 2ULL * 1024 * 1024;
     static constexpr std::size_t region_cache_limit_ = 512ULL * 1024;

@@ -310,12 +310,25 @@ LinkedPackage link_legacy_package(const Package &package,
         }
         // FUNC local records aren't part of chain resolution
     }
+    auto is_func_site = [&](std::size_t addr) -> bool {
+        if (lazy_programs) {
+            const auto found =
+                std::lower_bound(result.reference_addresses.begin(), result.reference_addresses.end(), addr);
+            if (found == result.reference_addresses.end() || *found != addr)
+                return false;
+            const auto ref_idx = static_cast<std::size_t>(found - result.reference_addresses.begin());
+            const auto site_symbol = result.reference_symbols[ref_idx];
+            return (site_symbol & reference_site_flag) != 0 && (site_symbol & reference_variable_flag) == 0;
+        }
+        const Instruction *ins = find_instruction(addr);
+        return ins && function_reference(*ins, version);
+    };
     auto resolve = [&](const std::vector<PackageSymbol> &symbols, bool variable) {
         auto &bindings = variable ? result.variable_at : result.function_at;
         for (std::size_t id = 0; id < symbols.size(); ++id) {
             const auto &symbol = symbols[id];
             std::size_t address = symbol.first_address;
-            if (version == 17 && !variable) {
+            if (version == 17 && !variable && symbol.occurrences > 0 && !is_func_site(address)) {
                 if (address < 4)
                     throw Error(ErrorKind::malformed, "function reference precedes its instruction", address);
                 address -= 4;
