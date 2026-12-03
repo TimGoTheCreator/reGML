@@ -147,6 +147,7 @@ class Canvas {
                                  double opacity) noexcept;
     bool color_write_all() const noexcept { return color_write_mask_ == 0xffffffffU; }
     bool standard_blend() const noexcept { return standard_blend_; }
+    void release_readback_scratch() const noexcept;
     struct CoordinateScale {
         double &active;
         double factor;

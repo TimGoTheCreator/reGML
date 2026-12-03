@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <new>
 #include <png.h>
 #if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64) || _M_IX86_FP >= 2
 #include <emmintrin.h>
@@ -688,13 +689,28 @@ Canvas::Canvas(int width, int height, bool main_screen)
         throw Error(ErrorKind::unsupported, "canvas dimensions exceed the supported 8192x8192 limit");
     pixels_.resize(static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_), 0xff000000);
 }
+void Canvas::release_readback_scratch() const noexcept {
+#if REGML_WII || REGML_LOW_MEMORY
+    std::vector<std::uint32_t>().swap(readback_scratch_);
+#endif
+}
 void Canvas::gpu_target(bool enabled) {
 #if REGML_WII || REGML_PS2 || REGML_GLMODERN || REGML_GX2
     if (enabled == gpu_)
         return;
     if (enabled) {
         std::vector<std::uint32_t>().swap(pixels_);
-#if REGML_GLMODERN
+        release_readback_scratch();
+#if REGML_WII
+        wii_gpu_set_blend_enable(blend_enabled_);
+        wii_gpu_set_blend_mode(blend_factors_[0], blend_factors_[1], blend_factors_[2], blend_factors_[3],
+                               blend_equations_[0], blend_equations_[1]);
+        wii_gpu_set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
+        wii_gpu_set_color_mask((color_write_mask_ & 0x00ff0000U) != 0,
+                               (color_write_mask_ & 0x0000ff00U) != 0,
+                               (color_write_mask_ & 0x000000ffU) != 0,
+                               (color_write_mask_ & 0xff000000U) != 0);
+#elif REGML_GLMODERN
         glmodern::gl_gpu_set_blend_enable(blend_enabled_);
         glmodern::gl_gpu_set_blend_mode(blend_factors_[0], blend_factors_[1], blend_factors_[2], blend_factors_[3],
                                         blend_equations_[0], blend_equations_[1]);
@@ -715,7 +731,12 @@ void Canvas::gpu_target(bool enabled) {
 #endif
     } else {
         pixels_.resize(static_cast<std::size_t>(width_) * height_, 0xff000000);
-#if REGML_PS2
+#if REGML_WII
+        if (gpu_surface_id() != 0)
+            wii_gpu_surface_bind(gpu_surface_id(), width_, height_);
+        wii_gpu_readback(width_, height_, pixels_);
+        gpu_surface_.reset();
+#elif REGML_PS2
         if (!ps2_gpu_readback(pixels_))
             std::fill(pixels_.begin(), pixels_.end(), 0xff000000);
 #elif REGML_GLMODERN
@@ -725,6 +746,7 @@ void Canvas::gpu_target(bool enabled) {
         gx2::gx2_gpu_readback(width_, height_, pixels_);
         gpu_surface_.reset();
 #endif
+        release_readback_scratch();
     }
     gpu_ = enabled;
 #else
@@ -733,10 +755,12 @@ void Canvas::gpu_target(bool enabled) {
 }
 
 void Canvas::enable_gpu_surface() {
-#if REGML_GLMODERN || REGML_GX2
+#if REGML_WII || REGML_GLMODERN || REGML_GX2
     if (gpu_surface_id() != 0)
         return;
-#if REGML_GLMODERN
+#if REGML_WII
+    const std::uint32_t id = wii_gpu_surface_create(width_, height_);
+#elif REGML_GLMODERN
     const std::uint32_t id = glmodern::gl_gpu_surface_create(width_, height_);
 #elif REGML_GX2
     const std::uint32_t id = gx2::gx2_gpu_surface_create(width_, height_);
@@ -745,7 +769,9 @@ void Canvas::enable_gpu_surface() {
         return;
     gpu_surface_ = std::shared_ptr<std::uint32_t>(new std::uint32_t(id), [](std::uint32_t *p) {
         if (p) {
-#if REGML_GLMODERN
+#if REGML_WII
+            wii_gpu_surface_destroy(*p);
+#elif REGML_GLMODERN
             glmodern::gl_gpu_surface_destroy(*p);
 #elif REGML_GX2
             gx2::gx2_gpu_surface_destroy(*p);
@@ -759,7 +785,11 @@ void Canvas::enable_gpu_surface() {
 
 void Canvas::blend_enable(bool enabled) noexcept {
     blend_enabled_ = enabled;
-#if REGML_GLMODERN
+#if REGML_WII
+    if (gpu_) {
+        wii_gpu_set_blend_enable(enabled);
+    }
+#elif REGML_GLMODERN
     if (gpu_) {
         glmodern::gl_gpu_set_blend_enable(enabled);
     }
@@ -782,7 +812,12 @@ void Canvas::blend_mode(int source_rgb,
         blend_factors_ == std::array<int, 4>{5, 6, 5, 6} && blend_equations_ == std::array<int, 2>{0, 0};
     additive_blend_ =
         blend_factors_ == std::array<int, 4>{5, 2, 5, 2} && blend_equations_ == std::array<int, 2>{0, 0};
-#if REGML_GLMODERN
+#if REGML_WII
+    if (gpu_) {
+        wii_gpu_set_blend_mode(source_rgb, destination_rgb, source_alpha, destination_alpha,
+                               equation_rgb, equation_alpha);
+    }
+#elif REGML_GLMODERN
     if (gpu_) {
         glmodern::gl_gpu_set_blend_mode(source_rgb, destination_rgb, source_alpha, destination_alpha,
                                         equation_rgb, equation_alpha);
@@ -797,7 +832,11 @@ void Canvas::blend_mode(int source_rgb,
 
 void Canvas::alpha_test_enable(bool enabled) noexcept {
     alpha_test_enabled_ = enabled;
-#if REGML_GLMODERN
+#if REGML_WII
+    if (gpu_) {
+        wii_gpu_set_alpha_test(enabled, static_cast<float>(alpha_test_ref_) / 255.0f);
+    }
+#elif REGML_GLMODERN
     if (gpu_) {
         glmodern::gl_gpu_set_alpha_test(enabled, static_cast<float>(alpha_test_ref_) / 255.0f);
     }
@@ -810,7 +849,11 @@ void Canvas::alpha_test_enable(bool enabled) noexcept {
 
 void Canvas::alpha_test_ref(unsigned value) noexcept {
     alpha_test_ref_ = value > 255 ? 255 : value;
-#if REGML_GLMODERN
+#if REGML_WII
+    if (gpu_) {
+        wii_gpu_set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
+    }
+#elif REGML_GLMODERN
     if (gpu_) {
         glmodern::gl_gpu_set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
     }
@@ -824,7 +867,11 @@ void Canvas::alpha_test_ref(unsigned value) noexcept {
 void Canvas::color_write_enable(bool red, bool green, bool blue, bool alpha) noexcept {
     color_write_mask_ = (red ? 0x00ff0000U : 0U) | (green ? 0x0000ff00U : 0U) |
                         (blue ? 0x000000ffU : 0U) | (alpha ? 0xff000000U : 0U);
-#if REGML_GLMODERN
+#if REGML_WII
+    if (gpu_) {
+        wii_gpu_set_color_mask(red, green, blue, alpha);
+    }
+#elif REGML_GLMODERN
     if (gpu_) {
         glmodern::gl_gpu_set_color_mask(red, green, blue, alpha);
     }
@@ -836,6 +883,8 @@ void Canvas::color_write_enable(bool red, bool green, bool blue, bool alpha) noe
 }
 bool Canvas::gpu_readback(std::span<std::uint32_t> pixels) const noexcept {
 #if REGML_WII
+    if (gpu_target())
+        wii_gpu_surface_bind(gpu_surface_id(), width_, height_);
     return wii_gpu_readback(width_, height_, pixels);
 #elif REGML_PS2
     return ps2_gpu_readback(pixels);
@@ -857,7 +906,7 @@ std::uint32_t Canvas::pixel(int x, int y) const {
         throw Error(ErrorKind::usage, "pixel is outside framebuffer");
 #if REGML_WII
     if (gpu_)
-        return wii_gpu_pixel(x, y);
+        return wii_gpu_surface_pixel(gpu_surface_id(), x, y);
 #elif REGML_PS2
     if (gpu_)
         return ps2_gpu_pixel(x, y);
@@ -877,6 +926,11 @@ void Canvas::clear(std::uint32_t bgr, double alpha) {
     const auto argb = (a << 24) | to_rgb(bgr);
 #if REGML_WII
     if (gpu_) {
+        if (gpu_surface_id() != 0) {
+            wii_gpu_surface_bind(gpu_surface_id(), width_, height_);
+            wii_gpu_surface_clear(argb);
+            return;
+        }
         wii_gpu_begin();
         wii_gpu_box(0, 0, width_, height_, argb);
         return;
@@ -918,7 +972,13 @@ void Canvas::clear(std::uint32_t bgr, double alpha) {
             store_pixel(x, y, argb);
 }
 void Canvas::clear_transparent() noexcept {
-#if REGML_GLMODERN
+#if REGML_WII
+    if (gpu_ && gpu_surface_id() != 0) {
+        wii_gpu_surface_bind(gpu_surface_id(), width_, height_);
+        wii_gpu_surface_clear(0x00000000U);
+        return;
+    }
+#elif REGML_GLMODERN
     if (gpu_ && gpu_surface_id() != 0) {
         glmodern::gl_gpu_surface_bind(gpu_surface_id(), width_, height_);
         glmodern::gl_gpu_surface_clear(0x00000000U);
@@ -1730,8 +1790,30 @@ void Canvas::draw_surface(const Canvas &source,
         return;
 #if REGML_WII
     if (gpu_) {
-        wii_gpu_image(source.pixels_, source.width_, 0, 0, source.width_, source.height_, x, y,
-                      source.width_ * sx, source.height_ * sy, angle, tint, opacity);
+        if (source.gpu_surface_id() != 0 && &source != this) {
+            if (wii_gpu_surface_draw(source.gpu_surface_id(), 0, 0, source.width_, source.height_, x, y,
+                                     source.width_ * sx, source.height_ * sy, angle, to_rgb(tint),
+                                     opacity))
+                return;
+        }
+        if (&source == this || source.gpu_) {
+            bool ok = false;
+            try {
+                readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
+                ok = source.gpu_readback(readback_scratch_);
+            } catch (const std::bad_alloc &) {
+                ok = false;
+            }
+            if (ok)
+                wii_gpu_image(readback_scratch_, source.width_, 0, 0, source.width_, source.height_, x, y,
+                              source.width_ * sx, source.height_ * sy, angle, to_rgb(tint), opacity);
+            release_readback_scratch();
+            if (!ok)
+                return;
+        } else {
+            wii_gpu_image(source.pixels_, source.width_, 0, 0, source.width_, source.height_, x, y,
+                          source.width_ * sx, source.height_ * sy, angle, to_rgb(tint), opacity);
+        }
         return;
     }
 #elif REGML_PS2
@@ -1902,11 +1984,38 @@ void Canvas::draw_surface_part(const Canvas &source,
 
 #if REGML_WII
     if (gpu_) {
-        wii_gpu_image(source.pixels_, source.width_, static_cast<int>(std::floor(source_left)),
-                      static_cast<int>(std::floor(source_top)),
-                      static_cast<int>(std::ceil(source_right) - std::floor(source_left)),
-                      static_cast<int>(std::ceil(source_bottom) - std::floor(source_top)), draw_x, draw_y,
-                      draw_width, draw_height, 0, to_rgb(tint), opacity);
+        if (source.gpu_surface_id() != 0 && &source != this) {
+            if (wii_gpu_surface_draw(
+                    source.gpu_surface_id(), std::floor(source_left), std::floor(source_top),
+                    std::ceil(source_right) - std::floor(source_left),
+                    std::ceil(source_bottom) - std::floor(source_top), draw_x, draw_y, draw_width, draw_height, 0,
+                    to_rgb(tint), opacity))
+                return;
+        }
+        if (&source == this || source.gpu_) {
+            bool ok = false;
+            try {
+                readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
+                ok = source.gpu_readback(readback_scratch_);
+            } catch (const std::bad_alloc &) {
+                ok = false;
+            }
+            if (ok)
+                wii_gpu_image(readback_scratch_, source.width_, static_cast<int>(std::floor(source_left)),
+                              static_cast<int>(std::floor(source_top)),
+                              static_cast<int>(std::ceil(source_right) - std::floor(source_left)),
+                              static_cast<int>(std::ceil(source_bottom) - std::floor(source_top)), draw_x, draw_y,
+                              draw_width, draw_height, 0, to_rgb(tint), opacity);
+            release_readback_scratch();
+            if (!ok)
+                return;
+        } else {
+            wii_gpu_image(source.pixels_, source.width_, static_cast<int>(std::floor(source_left)),
+                          static_cast<int>(std::floor(source_top)),
+                          static_cast<int>(std::ceil(source_right) - std::floor(source_left)),
+                          static_cast<int>(std::ceil(source_bottom) - std::floor(source_top)), draw_x, draw_y,
+                          draw_width, draw_height, 0, to_rgb(tint), opacity);
+        }
         return;
     }
 #elif REGML_PS2
@@ -2065,8 +2174,38 @@ void Canvas::copy_surface_part(const Canvas &source,
         if (src_w <= 0 || src_h <= 0)
             return;
 #if REGML_WII
-        wii_gpu_image(source.pixels_, source.width_, src_l, src_t, src_w, src_h, draw_x, draw_y,
-                      draw_width, draw_height, 0, 0xffffff, 1.0);
+        auto restore_wii_state = [&]() {
+            wii_gpu_set_blend_enable(blend_enabled_);
+            wii_gpu_set_alpha_test(alpha_test_enabled_, static_cast<float>(alpha_test_ref_) / 255.0f);
+            wii_gpu_set_color_mask((color_write_mask_ & 0x00ff0000U) != 0,
+                                   (color_write_mask_ & 0x0000ff00U) != 0,
+                                   (color_write_mask_ & 0x000000ffU) != 0,
+                                   (color_write_mask_ & 0xff000000U) != 0);
+        };
+        wii_gpu_set_blend_enable(false);
+        wii_gpu_set_alpha_test(false, 0.0f);
+        wii_gpu_set_color_mask(true, true, true, true);
+        if (source.gpu_surface_id() != 0 && &source != this) {
+            if (wii_gpu_surface_draw(source.gpu_surface_id(), src_l, src_t, src_w, src_h, draw_x,
+                                     draw_y, draw_width, draw_height, 0, 0xffffff, 1.0)) {
+                restore_wii_state();
+                return;
+            }
+        }
+        if (&source == this || source.gpu_) {
+            try {
+                readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
+                if (source.gpu_readback(readback_scratch_))
+                    wii_gpu_image(readback_scratch_, source.width_, src_l, src_t, src_w, src_h, draw_x,
+                                  draw_y, draw_width, draw_height, 0, 0xffffff, 1.0);
+            } catch (const std::bad_alloc &) {
+            }
+            release_readback_scratch();
+        } else {
+            wii_gpu_image(source.pixels_, source.width_, src_l, src_t, src_w, src_h, draw_x, draw_y,
+                          draw_width, draw_height, 0, 0xffffff, 1.0);
+        }
+        restore_wii_state();
         return;
 #elif REGML_PS2
         if (&source == this) {
@@ -2382,9 +2521,27 @@ void Canvas::rectangle(double x1, double y1, double x2, double y2, bool outline)
     if (l >= r || t >= b)
         return;
 #if REGML_WII
-    if (gpu_ && !outline) {
-        wii_gpu_box(l, t, r - l, b - t, (alpha_ << 24) | rgb_);
-        return;
+    if (gpu_) {
+        if (!outline) {
+            wii_gpu_box(l, t, r - l, b - t, (alpha_ << 24) | rgb_);
+            return;
+        }
+        if (color_write_all() && blend_enabled_ && !alpha_test_enabled_ && standard_blend()) {
+            const auto rgba = (alpha_ << 24) | rgb_;
+            if (t == top)
+                wii_gpu_box(l, t, r - l, 1, rgba);
+            if (b - 1 == bottom - 1 && b - 1 != top)
+                wii_gpu_box(l, b - 1, r - l, 1, rgba);
+            const int inner_t = (t == top) ? t + 1 : t;
+            const int inner_b = (b - 1 == bottom - 1) ? b - 1 : b;
+            if (inner_t < inner_b) {
+                if (l == left)
+                    wii_gpu_box(l, inner_t, 1, inner_b - inner_t, rgba);
+                if (r - 1 == right - 1 && r - 1 != left)
+                    wii_gpu_box(r - 1, inner_t, 1, inner_b - inner_t, rgba);
+            }
+            return;
+        }
     }
 #elif REGML_PS2
     if (gpu_ && !outline) {
@@ -3255,7 +3412,7 @@ std::uint64_t Canvas::hash() const noexcept {
 #if REGML_WII
             for (int y = 0; y < height_; ++y)
                 for (int x = 0; x < width_; ++x)
-                    add_pixel(wii_gpu_pixel(x, y));
+                    add_pixel(wii_gpu_surface_pixel(gpu_surface_id(), x, y));
             return value;
 #elif REGML_PS2
             for (int y = 0; y < height_; ++y)
@@ -3277,9 +3434,14 @@ std::uint64_t Canvas::hash() const noexcept {
     }
     for (auto pixel : source)
         add_pixel(pixel);
+    release_readback_scratch();
     return value;
 }
 void Canvas::save_bmp(const std::filesystem::path &path) const {
+    struct ScratchGuard {
+        const Canvas &self;
+        ~ScratchGuard() { self.release_readback_scratch(); }
+    } scratch_guard{*this};
     std::span<const std::uint32_t> source = pixels_;
     if (gpu_) {
         readback_scratch_.resize(static_cast<std::size_t>(width_) * height_);
@@ -3332,6 +3494,10 @@ void Canvas::save_bmp(const std::filesystem::path &path) const {
         throw Error(ErrorKind::io, "screenshot write failed");
 }
 void Canvas::save_png(const std::filesystem::path &path) const {
+    struct ScratchGuard {
+        const Canvas &self;
+        ~ScratchGuard() { self.release_readback_scratch(); }
+    } scratch_guard{*this};
     std::span<const std::uint32_t> source = pixels_;
     if (gpu_) {
         readback_scratch_.resize(static_cast<std::size_t>(width_) * height_);

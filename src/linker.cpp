@@ -1,8 +1,10 @@
 #include "linker.hpp"
 #include <algorithm>
+#include <array>
 #include <iterator>
 #include <limits>
 #include <map>
+#include <tuple>
 namespace regml {
 namespace {
 bool variable_reference(const Instruction &ins) {
@@ -42,21 +44,39 @@ LinkedPackage link_legacy_package(const Package &package,
     constexpr std::uint32_t reference_operand_mask = 0x3fffffffU;
     static_assert(sizeof(LinkedPackage::ReferenceBinding) == 12);
     std::vector<LinkedPackage::ReferenceBinding> reference_bindings;
-    const auto variable_count = [&](const Chunk &chunk, const auto &bytes) {
+    const auto vari_count = [&](const Chunk &chunk) {
         if (chunk.size < 12)
             throw Error(ErrorKind::malformed, "invalid legacy VARI record range", chunk.data_offset);
         const auto records_size = chunk.size - 12;
         const auto padding_size = records_size % 20;
         if (padding_size != 0) {
-            const bool aligned_v17_padding =
-                version == 17 && padding_size <= 15 && (chunk.data_offset % 16 + chunk.size % 16) % 16 == 0 &&
-                std::all_of(bytes.end() - static_cast<std::ptrdiff_t>(padding_size), bytes.end(),
-                            [](std::uint8_t byte) { return byte == 0; });
+            bool aligned_v17_padding = false;
+            if (version == 17 && padding_size <= 15 && (chunk.data_offset % 16 + chunk.size % 16) % 16 == 0) {
+                std::array<std::uint8_t, 15> tail{};
+                package.read_into(chunk.data_offset + chunk.size - padding_size,
+                                  std::span<std::uint8_t>(tail.data(), padding_size));
+                aligned_v17_padding = std::all_of(tail.begin(), tail.begin() + static_cast<std::ptrdiff_t>(padding_size),
+                                                  [](std::uint8_t byte) { return byte == 0; });
+            }
             if (!aligned_v17_padding)
                 throw Error(ErrorKind::malformed, "invalid legacy VARI record range", chunk.data_offset);
         }
         return records_size / 20;
     };
+    const auto func_count = [&](const Chunk &chunk) {
+        if (chunk.size < 4)
+            throw Error(ErrorKind::malformed, "truncated function table", chunk.data_offset);
+        std::array<std::uint8_t, 4> hdr{};
+        package.read_into(chunk.data_offset, hdr);
+        const auto count = static_cast<std::size_t>(BinaryView(hdr, chunk.data_offset).u32(0));
+        if (count > limits.max_entries)
+            throw Error(ErrorKind::unsupported, "function count exceeds limit", chunk.data_offset);
+        if (count > (chunk.size - 4) / 12)
+            throw Error(ErrorKind::malformed, "truncated function table", chunk.data_offset);
+        return count;
+    };
+    std::vector<ProgramRange> ranges;
+    std::vector<std::uint8_t> optional_bits;
     if (lazy_programs) {
         std::size_t reference_count = 0;
         auto add_occurrences = [&](std::uint32_t occurrences, std::size_t at) {
@@ -66,95 +86,167 @@ LinkedPackage link_legacy_package(const Package &package,
             reference_count += occurrences;
         };
         if (const auto *chunk = package.find_chunk("VARI"); chunk && chunk->size) {
-            const auto bytes = package.read_bytes(chunk->data_offset, chunk->size);
-            const BinaryView data(bytes, chunk->data_offset);
-            const auto count = variable_count(*chunk, bytes);
+            const auto count = vari_count(*chunk);
             if (count > limits.max_entries)
                 throw Error(ErrorKind::unsupported, "variable count exceeds limit", chunk->data_offset);
-            for (std::size_t i = 0; i < count; ++i)
-                add_occurrences(data.u32(24 + i * 20), chunk->data_offset + 24 + i * 20);
+            std::array<std::uint8_t, 4080> buf{};
+            constexpr std::size_t batch_records = buf.size() / 20;
+            for (std::size_t base = 0; base < count; base += batch_records) {
+                const auto batch = std::min(batch_records, count - base);
+                const auto offset = chunk->data_offset + 12 + base * 20;
+                package.read_into(offset, std::span<std::uint8_t>(buf.data(), batch * 20));
+                const BinaryView data(std::span<const std::uint8_t>(buf.data(), batch * 20), offset);
+                for (std::size_t i = 0; i < batch; ++i)
+                    add_occurrences(data.u32(12 + i * 20), offset + 12 + i * 20);
+            }
         }
         if (const auto *chunk = package.find_chunk("FUNC"); chunk && chunk->size) {
-            if (chunk->size < 4)
-                throw Error(ErrorKind::malformed, "truncated function table", chunk->data_offset);
-            const auto bytes = package.read_bytes(chunk->data_offset, chunk->size);
-            const BinaryView data(bytes, chunk->data_offset);
-            const auto count = static_cast<std::size_t>(data.u32(0));
-            if (count > limits.max_entries)
-                throw Error(ErrorKind::unsupported, "function count exceeds limit", chunk->data_offset);
-            if (count > (chunk->size - 4) / 12)
-                throw Error(ErrorKind::malformed, "truncated function table", chunk->data_offset);
-            for (std::size_t i = 0; i < count; ++i)
-                add_occurrences(data.u32(8 + i * 12), chunk->data_offset + 8 + i * 12);
+            const auto count = func_count(*chunk);
+            std::array<std::uint8_t, 4080> buf{};
+            constexpr std::size_t batch_records = buf.size() / 12;
+            for (std::size_t base = 0; base < count; base += batch_records) {
+                const auto batch = std::min(batch_records, count - base);
+                const auto offset = chunk->data_offset + 4 + base * 12;
+                package.read_into(offset, std::span<std::uint8_t>(buf.data(), batch * 12));
+                const BinaryView data(std::span<const std::uint8_t>(buf.data(), batch * 12), offset);
+                for (std::size_t i = 0; i < batch; ++i)
+                    add_occurrences(data.u32(4 + i * 12), offset + 4 + i * 12);
+            }
         }
+        if (result.shared_code) {
+            struct BlobKey {
+                std::size_t offset, length, code_index;
+            };
+            std::vector<BlobKey> keys;
+            keys.reserve(package.code().size());
+            for (std::size_t i = 0; i < package.code().size(); ++i) {
+                const auto &entry = package.code()[i];
+                keys.push_back({entry.bytecode_offset, entry.bytecode_length, i});
+            }
+            std::sort(keys.begin(), keys.end(), [](const BlobKey &a, const BlobKey &b) {
+                return std::tie(a.offset, a.length, a.code_index) < std::tie(b.offset, b.length, b.code_index);
+            });
+            result.code_to_program.resize(package.code().size());
+            for (std::size_t k = 0; k < keys.size();) {
+                const auto off = keys[k].offset;
+                const auto len = keys[k].length;
+                const auto program_index = result.programs.size();
+                result.program_code_entries.push_back(keys[k].code_index);
+                Program skeleton;
+                skeleton.origin = off;
+                skeleton.byte_length = len;
+                skeleton.bytecode_version = version;
+                result.programs.push_back(std::move(skeleton));
+                if (len)
+                    ranges.push_back({off, off + len, program_index});
+                while (k < keys.size() && keys[k].offset == off && keys[k].length == len) {
+                    result.code_to_program[keys[k].code_index] = program_index;
+                    ++k;
+                }
+            }
+        } else {
+            ranges.reserve(package.code().size());
+            result.programs.reserve(package.code().size());
+            for (std::size_t i = 0; i < package.code().size(); ++i) {
+                const auto &entry = package.code()[i];
+                Program skeleton;
+                skeleton.origin = entry.bytecode_offset;
+                skeleton.byte_length = entry.bytecode_length;
+                skeleton.bytecode_version = version;
+                result.programs.push_back(std::move(skeleton));
+                if (entry.bytecode_length)
+                    ranges.push_back({entry.bytecode_offset, entry.bytecode_offset + entry.bytecode_length, i});
+            }
+        }
+        std::sort(ranges.begin(), ranges.end(),
+                  [](const auto &left, const auto &right) { return left.begin < right.begin; });
+        for (std::size_t i = 1; i < ranges.size(); ++i)
+            if (ranges[i].begin < ranges[i - 1].end)
+                throw Error(ErrorKind::unsupported, "overlapping CODE blobs require a shared-code profile",
+                            ranges[i].begin);
+        result.program_reference_ranges.resize(result.programs.size());
         // don't let a bad occurrence count trigger a huge allocation before
         // we know those references are in the decoded instructions
         const auto reserve_hint =
             std::min({reference_count, package.code().size() * 64, std::size_t{512 * 1024}});
-        reference_bindings.reserve(reserve_hint);
-    }
-    std::vector<ProgramRange> ranges;
-    ranges.reserve(package.code().size());
-    result.programs.reserve(package.code().size());
-    std::map<std::pair<std::size_t, std::size_t>, std::size_t> shared_blobs;
-    if (result.shared_code)
-        result.code_to_program.reserve(package.code().size());
-    for (std::size_t i = 0; i < package.code().size(); ++i) {
-        const auto &entry = package.code()[i];
-        if (result.shared_code) {
-            const auto key = std::pair{entry.bytecode_offset, entry.bytecode_length};
-            if (const auto found = shared_blobs.find(key); found != shared_blobs.end()) {
-                result.code_to_program.push_back(found->second);
-                continue;
-            }
-            const auto shared_index = result.programs.size();
-            shared_blobs.emplace(key, shared_index);
-            result.code_to_program.push_back(shared_index);
-            result.program_code_entries.push_back(i);
-        }
-        const auto bytes = package.code_bytes(i);
-        auto program =
-            decode(BinaryView(bytes, entry.bytecode_offset), version, {1'000'000, build_instruction_index});
-        result.instruction_count += program.instructions.size();
-        // check the total package size too; per-program limits aren't enough
-        if (result.instruction_count > 10'000'000)
-            throw Error(ErrorKind::unsupported, "package instruction limit exceeded");
-        const auto program_index = result.shared_code ? result.code_to_program.back() : i;
-        if (program.byte_length)
-            ranges.push_back({program.origin, program.origin + program.byte_length, program_index});
-        if (lazy_programs) {
+        result.reference_addresses.reserve(reserve_hint);
+        result.reference_symbols.reserve(reserve_hint);
+        optional_bits.reserve((reserve_hint + 7) / 8);
+        for (const auto &range : ranges) {
+            const auto code_index = result.shared_code ? result.program_code_entries[range.index] : range.index;
+            const auto bytes = package.code_bytes(code_index);
+            auto program =
+                decode(BinaryView(bytes, range.begin), version, {1'000'000, build_instruction_index});
+            result.instruction_count += program.instructions.size();
+            if (result.instruction_count > 10'000'000)
+                throw Error(ErrorKind::unsupported, "package instruction limit exceeded");
+            if (result.reference_symbols.size() > std::numeric_limits<std::uint32_t>::max())
+                throw Error(ErrorKind::unsupported, "compact reference table exceeds 32-bit range");
+            auto &program_range = result.program_reference_ranges[range.index];
+            program_range.offset = static_cast<std::uint32_t>(result.reference_symbols.size());
             for (const auto &ins : program.instructions) {
                 const bool variable_op = variable_reference(ins);
                 const bool function_op = function_reference(ins, version);
-                if (function_op || variable_op)
-                    reference_bindings.push_back({static_cast<std::uint32_t>(program.origin + ins.offset),
-                                                  (ins.reference_value() & reference_operand_mask) |
-                                                      (variable_op ? reference_variable_flag : 0U) |
-                                                      reference_site_flag,
-                                                  optional_function_reference(ins, version)});
+                if (function_op || variable_op) {
+                    const auto ref_idx = result.reference_symbols.size();
+                    result.reference_addresses.push_back(
+                        static_cast<std::uint32_t>(program.origin + ins.offset));
+                    result.reference_symbols.push_back((ins.reference_value() & reference_operand_mask) |
+                                                       (variable_op ? reference_variable_flag : 0U) |
+                                                       reference_site_flag);
+                    if ((ref_idx >> 3) >= optional_bits.size())
+                        optional_bits.push_back(0);
+                    if (optional_function_reference(ins, version))
+                        optional_bits[ref_idx >> 3] |= static_cast<std::uint8_t>(1U << (ref_idx & 7));
+                }
                 if (ins.type1 == DataType::string && ins.has_reference() &&
                     ins.reference_value() >= package.strings().size())
                     throw Error(ErrorKind::malformed, "string immediate is out of range",
                                 program.origin + ins.offset + 4);
             }
-            Program skeleton;
-            skeleton.origin = program.origin;
-            skeleton.byte_length = program.byte_length;
-            skeleton.bytecode_version = version;
-            result.programs.push_back(std::move(skeleton));
-        } else {
+            const auto count = result.reference_symbols.size() - program_range.offset;
+            if (count > std::numeric_limits<std::uint32_t>::max())
+                throw Error(ErrorKind::unsupported, "per-program reference table exceeds 32-bit range");
+            program_range.count = static_cast<std::uint32_t>(count);
+        }
+    } else {
+        ranges.reserve(package.code().size());
+        result.programs.reserve(package.code().size());
+        std::map<std::pair<std::size_t, std::size_t>, std::size_t> shared_blobs;
+        if (result.shared_code)
+            result.code_to_program.reserve(package.code().size());
+        for (std::size_t i = 0; i < package.code().size(); ++i) {
+            const auto &entry = package.code()[i];
+            if (result.shared_code) {
+                const auto key = std::pair{entry.bytecode_offset, entry.bytecode_length};
+                if (const auto found = shared_blobs.find(key); found != shared_blobs.end()) {
+                    result.code_to_program.push_back(found->second);
+                    continue;
+                }
+                const auto shared_index = result.programs.size();
+                shared_blobs.emplace(key, shared_index);
+                result.code_to_program.push_back(shared_index);
+                result.program_code_entries.push_back(i);
+            }
+            const auto bytes = package.code_bytes(i);
+            auto program =
+                decode(BinaryView(bytes, entry.bytecode_offset), version, {1'000'000, build_instruction_index});
+            result.instruction_count += program.instructions.size();
+            // check the total package size too; per-program limits aren't enough
+            if (result.instruction_count > 10'000'000)
+                throw Error(ErrorKind::unsupported, "package instruction limit exceeded");
+            const auto program_index = result.shared_code ? result.code_to_program.back() : i;
+            if (program.byte_length)
+                ranges.push_back({program.origin, program.origin + program.byte_length, program_index});
             result.programs.push_back(std::move(program));
         }
+        std::sort(ranges.begin(), ranges.end(),
+                  [](const auto &left, const auto &right) { return left.begin < right.begin; });
+        for (std::size_t i = 1; i < ranges.size(); ++i)
+            if (ranges[i].begin < ranges[i - 1].end)
+                throw Error(ErrorKind::unsupported, "overlapping CODE blobs require a shared-code profile",
+                            ranges[i].begin);
     }
-    std::sort(ranges.begin(), ranges.end(),
-              [](const auto &left, const auto &right) { return left.begin < right.begin; });
-    for (std::size_t i = 1; i < ranges.size(); ++i)
-        if (ranges[i].begin < ranges[i - 1].end)
-            throw Error(ErrorKind::unsupported, "overlapping CODE blobs require a shared-code profile",
-                        ranges[i].begin);
-    if (lazy_programs)
-        std::sort(reference_bindings.begin(), reference_bindings.end(),
-                  [](const auto &left, const auto &right) { return left.address < right.address; });
     auto find_instruction = [&](std::size_t address) -> Instruction * {
         const auto it = std::upper_bound(
             ranges.begin(), ranges.end(), address,
@@ -188,24 +280,34 @@ LinkedPackage link_legacy_package(const Package &package,
         return symbol;
     };
     if (const auto *chunk = package.find_chunk("VARI"); chunk && chunk->size) {
-        const auto bytes = package.read_bytes(chunk->data_offset, chunk->size);
-        const BinaryView data(bytes, chunk->data_offset);
-        const auto count = variable_count(*chunk, bytes);
+        const auto count = vari_count(*chunk);
         if (count > limits.max_entries)
             throw Error(ErrorKind::unsupported, "variable count exceeds limit", chunk->data_offset);
-        for (std::size_t i = 0; i < count; ++i)
-            result.variables.push_back(read_symbol(data, 12 + i * 20, true));
+        result.variables.reserve(count);
+        std::array<std::uint8_t, 4080> buf{};
+        constexpr std::size_t batch_records = buf.size() / 20;
+        for (std::size_t base = 0; base < count; base += batch_records) {
+            const auto batch = std::min(batch_records, count - base);
+            const auto offset = chunk->data_offset + 12 + base * 20;
+            package.read_into(offset, std::span<std::uint8_t>(buf.data(), batch * 20));
+            const BinaryView data(std::span<const std::uint8_t>(buf.data(), batch * 20), offset);
+            for (std::size_t i = 0; i < batch; ++i)
+                result.variables.push_back(read_symbol(data, i * 20, true));
+        }
     }
     if (const auto *chunk = package.find_chunk("FUNC"); chunk && chunk->size) {
-        const auto bytes = package.read_bytes(chunk->data_offset, chunk->size);
-        const BinaryView local(bytes, chunk->data_offset);
-        const auto count = static_cast<std::size_t>(local.u32(0));
-        if (count > limits.max_entries)
-            throw Error(ErrorKind::unsupported, "function count exceeds limit", chunk->data_offset);
-        if (count > (chunk->size - 4) / 12)
-            throw Error(ErrorKind::malformed, "truncated function table", chunk->data_offset);
-        for (std::size_t i = 0; i < count; ++i)
-            result.functions.push_back(read_symbol(local, 4 + i * 12, false));
+        const auto count = func_count(*chunk);
+        result.functions.reserve(count);
+        std::array<std::uint8_t, 4080> buf{};
+        constexpr std::size_t batch_records = buf.size() / 12;
+        for (std::size_t base = 0; base < count; base += batch_records) {
+            const auto batch = std::min(batch_records, count - base);
+            const auto offset = chunk->data_offset + 4 + base * 12;
+            package.read_into(offset, std::span<std::uint8_t>(buf.data(), batch * 12));
+            const BinaryView local(std::span<const std::uint8_t>(buf.data(), batch * 12), offset);
+            for (std::size_t i = 0; i < batch; ++i)
+                result.functions.push_back(read_symbol(local, i * 12, false));
+        }
         // FUNC local records aren't part of chain resolution
     }
     auto resolve = [&](const std::vector<PackageSymbol> &symbols, bool variable) {
@@ -220,29 +322,28 @@ LinkedPackage link_legacy_package(const Package &package,
             }
             for (std::size_t n = 0; n < symbol.occurrences; ++n) {
                 Instruction *instruction = nullptr;
-                LinkedPackage::ReferenceBinding *site = nullptr;
                 std::uint32_t next = 0;
                 if (lazy_programs) {
-                    const auto found = std::lower_bound(
-                        reference_bindings.begin(), reference_bindings.end(), address,
-                        [](const auto &entry, std::size_t key) { return entry.address < key; });
-                    if (found != reference_bindings.end() && found->address == address)
-                        site = &*found;
-                    if (!site)
+                    const auto found = std::lower_bound(result.reference_addresses.begin(),
+                                                        result.reference_addresses.end(), address);
+                    if (found == result.reference_addresses.end() || *found != address)
                         throw Error(ErrorKind::malformed, "reference chain does not target an instruction",
                                     address);
-                    if ((site->symbol & reference_site_flag) == 0 ||
-                        ((site->symbol & reference_variable_flag) != 0) != variable)
+                    const auto ref_idx =
+                        static_cast<std::size_t>(found - result.reference_addresses.begin());
+                    auto &site_symbol = result.reference_symbols[ref_idx];
+                    if ((site_symbol & reference_site_flag) == 0 ||
+                        ((site_symbol & reference_variable_flag) != 0) != variable)
                         throw Error(ErrorKind::malformed, "reference chain targets wrong instruction kind",
                                     address);
-                    if (site->symbol < reference_variable_flag)
+                    if (site_symbol < reference_variable_flag)
                         throw Error(ErrorKind::malformed, "reference chain overlaps another occurrence",
                                     address);
                     if (id >= reference_variable_flag)
                         throw Error(ErrorKind::unsupported, "symbol ID exceeds compact reference range",
                                     address);
-                    next = site->symbol & reference_operand_mask;
-                    site->symbol = static_cast<std::uint32_t>(id);
+                    next = site_symbol & reference_operand_mask;
+                    site_symbol = static_cast<std::uint32_t>(id);
                 } else {
                     instruction = find_instruction(address);
                     if (!instruction)
@@ -283,62 +384,31 @@ LinkedPackage link_legacy_package(const Package &package,
     resolve(result.variables, true);
     resolve(result.functions, false);
     if (lazy_programs) {
-        for (const auto &reference : reference_bindings) {
-            if (reference.symbol >= reference_variable_flag && !reference.optional_function)
-                throw Error(ErrorKind::malformed,
-                            "variable or function instruction missing from symbol chains", reference.address);
+        for (std::size_t i = 0; i < result.reference_symbols.size(); ++i) {
+            if (result.reference_symbols[i] >= reference_variable_flag) {
+                const bool is_optional = (optional_bits[i >> 3] & (1U << (i & 7))) != 0;
+                if (!is_optional)
+                    throw Error(ErrorKind::malformed,
+                                "variable or function instruction missing from symbol chains",
+                                result.reference_addresses[i]);
+                result.reference_symbols[i] = Instruction::no_symbol;
+            }
         }
+        std::vector<std::uint8_t>().swap(optional_bits);
+        result.lazy_programs = true;
+        result.release_programs();
     } else {
         for (const auto &program : result.programs)
             for (const auto &ins : program.instructions) {
                 const auto address = program.origin + ins.offset;
                 if (ins.opcode() == Opcode::call && ins.symbol_id == Instruction::no_symbol)
                     throw Error(ErrorKind::malformed, "CALL missing from FUNC chains", address);
-                const bool variable_op =
-                    (ins.opcode() == Opcode::pop && ins.type1 != DataType::int16) ||
-                    ((ins.opcode() == Opcode::push || ins.opcode() == Opcode::push_local ||
-                      ins.opcode() == Opcode::push_global || ins.opcode() == Opcode::push_builtin) &&
-                     ins.type1 == DataType::variable);
-                if (variable_op && ins.symbol_id == Instruction::no_symbol)
-                    throw Error(ErrorKind::malformed, "variable instruction missing from VARI chains",
-                                address);
-                if (ins.type1 == DataType::string && ins.has_reference() &&
-                    ins.reference_value() >= package.strings().size())
-                    throw Error(ErrorKind::malformed, "string immediate is out of range", address + 4);
+                if (variable_reference(ins) && ins.symbol_id == Instruction::no_symbol)
+                    throw Error(ErrorKind::malformed, "variable instruction missing from VARI chains", address);
+                if (function_reference(ins, version) && ins.symbol_id == Instruction::no_symbol &&
+                    !optional_function_reference(ins, version))
+                    throw Error(ErrorKind::malformed, "function instruction missing from FUNC chains", address);
             }
-    }
-    if (lazy_programs) {
-        result.program_reference_ranges.resize(result.programs.size());
-        result.reference_symbols.reserve(reference_bindings.size());
-        std::size_t reference_index = 0;
-        for (const auto &range : ranges) {
-            if (result.reference_symbols.size() > std::numeric_limits<std::uint32_t>::max())
-                throw Error(ErrorKind::unsupported, "compact reference table exceeds 32-bit range");
-            auto &program_range = result.program_reference_ranges[range.index];
-            program_range.offset = static_cast<std::uint32_t>(result.reference_symbols.size());
-            while (reference_index < reference_bindings.size() &&
-                   reference_bindings[reference_index].address < range.begin)
-                throw Error(ErrorKind::malformed, "reference chain does not target a code entry",
-                            reference_bindings[reference_index].address);
-            while (reference_index < reference_bindings.size() &&
-                   reference_bindings[reference_index].address < range.end) {
-                const auto &reference = reference_bindings[reference_index];
-                result.reference_addresses.push_back(reference.address);
-                result.reference_symbols.push_back(
-                    reference.symbol < reference_variable_flag ? reference.symbol : Instruction::no_symbol);
-                ++reference_index;
-            }
-            const auto count = result.reference_symbols.size() - program_range.offset;
-            if (count > std::numeric_limits<std::uint32_t>::max())
-                throw Error(ErrorKind::unsupported, "per-program reference table exceeds 32-bit range");
-            program_range.count = static_cast<std::uint32_t>(count);
-        }
-        if (reference_index != reference_bindings.size())
-            throw Error(ErrorKind::malformed, "reference chain does not target a code entry",
-                        reference_bindings[reference_index].address);
-        std::vector<LinkedPackage::ReferenceBinding>().swap(reference_bindings);
-        result.lazy_programs = true;
-        result.release_programs();
     }
     return result;
 }

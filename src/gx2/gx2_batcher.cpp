@@ -3,6 +3,7 @@
 
 #include <coreinit/cache.h>
 #include <gx2/draw.h>
+#include <gx2/event.h>
 #include <gx2/mem.h>
 #include <gx2/registers.h>
 #include <gx2/shaders.h>
@@ -16,7 +17,7 @@
 namespace regml::gx2 {
 namespace {
 
-constexpr float DEG_TO_RAD = 0.017453292519943295769f;
+constexpr double DEG_TO_RAD = 3.14159265358979323846 / 180.0;
 
 void write_ubo_words(std::uint8_t *dst, std::uint32_t word_offset, const void *src, std::size_t word_count) noexcept {
     auto *out = reinterpret_cast<std::uint32_t *>(dst) + word_offset;
@@ -224,13 +225,18 @@ void Gx2Batcher::destroy() noexcept {
     ring_offset_ = 0;
     ubo_offset_ = 0;
     batch_count_ = 0;
+    custom_shader_id_ = -1;
     in_begin_ = false;
 }
 
 std::uint8_t *Gx2Batcher::alloc_ubo_slot(std::size_t size) noexcept {
     if (!ubo_ring_ || size > UBO_SLOT_SIZE) return nullptr;
     std::uint8_t *slot = ubo_ring_ + ubo_offset_ * UBO_SLOT_SIZE;
-    ubo_offset_ = (ubo_offset_ + 1) % UBO_SLOT_COUNT;
+    const std::size_t next = (ubo_offset_ + 1) % UBO_SLOT_COUNT;
+    if (next == 0) {
+        GX2DrawDone();
+    }
+    ubo_offset_ = next;
     std::memset(slot, 0, size);
     return slot;
 }
@@ -255,15 +261,32 @@ void Gx2Batcher::upload_vertex_projection() {
     }
 }
 
-void Gx2Batcher::begin(const Gx2Mat4 &projection) {
+void Gx2Batcher::bind_default_shader_state() {
     if (!shader_loaded_) return;
+    GX2SetShaderMode(use_ubo_ ? GX2_SHADER_MODE_UNIFORM_BLOCK : GX2_SHADER_MODE_UNIFORM_REGISTER);
+    GX2SetFetchShader(&shader_group_.fetchShader);
+    GX2SetVertexShader(shader_group_.vertexShader);
+    GX2SetPixelShader(shader_group_.pixelShader);
+    GX2SetPixelSampler(&sampler_, ps_tex_loc_);
+    GX2SetDepthOnlyControl(GX2_DISABLE, GX2_DISABLE, GX2_COMPARE_FUNC_ALWAYS);
+    GX2SetCullOnlyControl(GX2_FRONT_FACE_CCW, GX2_DISABLE, GX2_DISABLE);
+    upload_vertex_projection();
 
-    projection_ = projection;
-    batch_count_ = 0;
-    current_texture_ = nullptr;
     last_bound_texture_ = nullptr;
     last_use_texture_ = -1;
     last_ps_use_tex_ = -1;
+    last_ps_alpha_test_ = !alpha_test_enabled_;
+    last_ps_alpha_ref_ = -1.0f;
+}
+
+void Gx2Batcher::begin(const Gx2Mat4 &projection) {
+    if (!shader_loaded_) return;
+    if (batch_count_ > 0) {
+        flush();
+    }
+
+    projection_ = projection;
+    current_texture_ = nullptr;
     has_applied_blend_ = false;
     blend_dirty_ = true;
     has_applied_color_mask_ = false;
@@ -271,25 +294,37 @@ void Gx2Batcher::begin(const Gx2Mat4 &projection) {
     alpha_test_dirty_ = true;
     in_begin_ = true;
 
-    GX2SetShaderMode(use_ubo_ ? GX2_SHADER_MODE_UNIFORM_BLOCK : GX2_SHADER_MODE_UNIFORM_REGISTER);
-    GX2SetFetchShader(&shader_group_.fetchShader);
-    GX2SetVertexShader(shader_group_.vertexShader);
-    GX2SetPixelShader(shader_group_.pixelShader);
-    GX2SetPixelSampler(&sampler_, ps_tex_loc_);
-    upload_vertex_projection();
-
-    GX2SetDepthOnlyControl(GX2_DISABLE, GX2_DISABLE, GX2_COMPARE_FUNC_ALWAYS);
-    GX2SetCullOnlyControl(GX2_FRONT_FACE_CCW, GX2_DISABLE, GX2_DISABLE);
-
-    blend_dirty_ = true;
-    color_mask_dirty_ = true;
-    alpha_test_dirty_ = true;
+    bind_default_shader_state();
+    apply_blend_state();
+    apply_color_mask();
+    apply_alpha_test();
 }
 
 void Gx2Batcher::set_projection(const Gx2Mat4 &projection) {
     projection_ = projection;
     if (in_begin_ && shader_loaded_) {
         upload_vertex_projection();
+    }
+}
+
+void Gx2Batcher::set_shader(int shader_id) {
+    if (custom_shader_id_ == shader_id) {
+        return;
+    }
+    if (in_begin_) {
+        flush();
+    }
+    custom_shader_id_ = shader_id;
+    if (in_begin_ && shader_loaded_) {
+        has_applied_blend_ = false;
+        blend_dirty_ = true;
+        has_applied_color_mask_ = false;
+        color_mask_dirty_ = true;
+        alpha_test_dirty_ = true;
+        bind_default_shader_state();
+        apply_blend_state();
+        apply_color_mask();
+        apply_alpha_test();
     }
 }
 
@@ -301,6 +336,7 @@ void Gx2Batcher::ensure_space(std::size_t vertices_needed, const GX2Texture *tex
         flush();
     }
     if (ring_offset_ + batch_count_ + vertices_needed > RING_CAPACITY_VERTICES) {
+        GX2DrawDone();
         ring_offset_ = 0;
     }
     current_texture_ = texture;
@@ -326,9 +362,9 @@ void Gx2Batcher::draw_quad(const GX2Texture *texture,
     float x3 = x, y3 = y + h;
 
     if (angle_degrees != 0.0f) {
-        const float rad = angle_degrees * DEG_TO_RAD;
-        const float cs = std::cos(rad);
-        const float sn = std::sin(rad);
+        const double rad = static_cast<double>(angle_degrees) * DEG_TO_RAD;
+        const float cs = static_cast<float>(std::cos(rad));
+        const float sn = static_cast<float>(std::sin(rad));
         const float wx = w * cs;
         const float wy = -w * sn;
         const float hx = h * sn;
@@ -348,6 +384,20 @@ void Gx2Batcher::draw_quad(const GX2Texture *texture,
     v[3] = {x0, y0, u0, v0, rgba};
     v[4] = {x2, y2, u1, v1, rgba};
     v[5] = {x3, y3, u0, v1, rgba};
+    batch_count_ += 6;
+}
+
+void Gx2Batcher::draw_quad_corners(const GX2Texture *texture, const std::array<Gx2Vertex, 4> &vertices) {
+    if (!in_begin_ || !shader_loaded_ || !ring_buffer_) return;
+    ensure_space(6, texture);
+
+    Gx2Vertex *v = ring_buffer_ + ring_offset_ + batch_count_;
+    v[0] = vertices[0];
+    v[1] = vertices[1];
+    v[2] = vertices[2];
+    v[3] = vertices[0];
+    v[4] = vertices[2];
+    v[5] = vertices[3];
     batch_count_ += 6;
 }
 

@@ -179,6 +179,14 @@ const GX2Texture* GX2TextureCache::get_or_upload(uint64_t key, uint32_t width, u
     if (const GX2Texture* cached = find(key)) {
         return cached;
     }
+    if (width == 0 || height == 0 || !rgba_pixels) {
+        return nullptr;
+    }
+
+    const std::size_t estimated_bytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u;
+    if (estimated_bytes <= budget_bytes_) {
+        evict_until_fits(estimated_bytes);
+    }
 
     TextureEntry entry;
     if (!create_texture_rgba8(entry, width, height, rgba_pixels)) {
@@ -222,7 +230,8 @@ void GX2TextureCache::clear() {
 }
 
 void GX2TextureCache::evict_until_fits(std::size_t incoming_bytes) {
-    while (!lru_.empty() && (used_bytes_ + incoming_bytes > budget_bytes_)) {
+    while (!lru_.empty() &&
+           (used_bytes_ > budget_bytes_ || incoming_bytes > budget_bytes_ - used_bytes_)) {
         auto& back = lru_.back();
         used_bytes_ -= back.entry.byte_size;
         index_.erase(back.key);

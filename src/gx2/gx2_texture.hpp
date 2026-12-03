@@ -64,6 +64,7 @@ public:
     void remove(uint64_t key);
     void clear();
 
+    void set_budget(std::size_t budget_bytes) { budget_bytes_ = budget_bytes; }
     std::size_t used_bytes() const { return used_bytes_; }
     std::size_t budget_bytes() const { return budget_bytes_; }
 

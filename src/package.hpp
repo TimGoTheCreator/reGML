@@ -83,7 +83,6 @@ class Package {
     std::vector<Chunk> chunks_;
     std::optional<GeneralInfo> info_;
     std::vector<StringRecord> strings_;
-    std::vector<std::uint8_t> string_chunk_;
     std::vector<char> string_data_;
     std::vector<std::size_t> string_data_offsets_;
     // STRG record indices are enough for the sorted pointer lookup; storing

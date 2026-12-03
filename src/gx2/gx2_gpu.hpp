@@ -31,6 +31,25 @@ void gx2_gpu_image(std::span<const std::uint32_t> pixels,
                    double opacity,
                    std::uint64_t key = 0);
 
+inline void gx2_gpu_sprite(std::uint64_t key,
+                           std::span<const std::uint32_t> pixels,
+                           int stride,
+                           int height,
+                           int left,
+                           int top,
+                           int width,
+                           int h,
+                           double x,
+                           double y,
+                           double dw,
+                           double dh,
+                           double angle,
+                           unsigned tint,
+                           double opacity) {
+    (void)height;
+    gx2_gpu_image(pixels, stride, left, top, width, h, x, y, dw, dh, angle, tint, opacity, key);
+}
+
 bool gx2_gpu_cached_sub_image(double x,
                               double y,
                               double dw,
@@ -65,6 +84,7 @@ bool gx2_gpu_cached_image(int width,
                           std::uint64_t key);
 
 std::uint32_t gx2_gpu_pixel(int x, int y);
+std::uint32_t gx2_gpu_surface_pixel(std::uint32_t surface_id, int x, int y);
 bool gx2_gpu_readback(int width, int height, std::span<std::uint32_t> pixels) noexcept;
 
 void gx2_gpu_box_batch_begin();

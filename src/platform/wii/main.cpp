@@ -2,6 +2,8 @@
 #include "platform/wii/host.hpp"
 #include "play.hpp"
 #include <cstdio>
+#include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -19,9 +21,28 @@ void wii_log(std::string_view message) {
     std::fclose(file);
     started = true;
 }
+
+[[noreturn]] void wii_terminate_handler() noexcept {
+    if (const auto ex = std::current_exception()) {
+        try {
+            std::rethrow_exception(ex);
+        } catch (const std::exception &error) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "terminate: %s", error.what());
+            wii_log(buf);
+        } catch (...) {
+            wii_log("terminate: unknown exception");
+        }
+    } else {
+        wii_log("terminate: called without active exception");
+    }
+    regml::report_wii_memory("on terminate");
+    std::abort();
+}
 } // namespace
 
 int main(int argc, char **argv) {
+    std::set_terminate(wii_terminate_handler);
     try {
         regml::initialize_wii_platform();
         wii_log("FAT mounted");
@@ -45,8 +66,15 @@ int main(int argc, char **argv) {
         return 0;
     } catch (const std::exception &error) {
         regml::report_wii_memory("after runtime failure");
-        wii_log(std::string("error: ") + error.what());
+        char buf[256];
+        std::snprintf(buf, sizeof(buf), "error: %s", error.what());
+        wii_log(buf);
         std::cerr << "reGML Wii error: " << error.what() << '\n';
+        return 1;
+    } catch (...) {
+        regml::report_wii_memory("after unknown runtime failure");
+        wii_log("error: unknown exception");
+        std::cerr << "reGML Wii error: unknown exception\n";
         return 1;
     }
 }

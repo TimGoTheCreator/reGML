@@ -13,12 +13,29 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <png.h>
+#if REGML_WII
+#include <malloc.h>
+extern "C" std::uint32_t SYS_GetArena2Size(void);
+#endif
 #if REGML_HAS_BZIP2
 #include <bzlib.h>
 #endif
 namespace regml {
 namespace {
+#if REGML_WII
+std::size_t wii_available_memory_bytes() noexcept {
+    const auto heap = mallinfo();
+    const std::size_t heap_free = heap.fordblks > 0 ? static_cast<std::size_t>(heap.fordblks) : 0;
+    const std::size_t mem2_free = static_cast<std::size_t>(SYS_GetArena2Size());
+    return heap_free + mem2_free;
+}
+std::uint32_t read_be32(const std::uint8_t *bytes) noexcept {
+    return (static_cast<std::uint32_t>(bytes[0]) << 24) | (static_cast<std::uint32_t>(bytes[1]) << 16) |
+           (static_cast<std::uint32_t>(bytes[2]) << 8) | static_cast<std::uint32_t>(bytes[3]);
+}
+#endif
 std::uint32_t next_asset_cache_generation = 0;
 struct DecodedQoi {
     int width = 0, height = 0;
@@ -722,13 +739,13 @@ std::array<double, 8> GameAssets::sprite_uvs(int id, double frame) {
     const auto &region = regions_[region_index].region;
     if (region.page < 0 || static_cast<std::size_t>(region.page) >= pages_.size())
         return {};
-    const auto &page = load_page(region.page);
-    if (page.width <= 0 || page.height <= 0)
+    int page_w = 0, page_h = 0;
+    if (!page_dimensions(region.page, page_w, page_h))
         return {};
-    return {static_cast<double>(region.x) / page.width,
-            static_cast<double>(region.y) / page.height,
-            static_cast<double>(region.x + region.w) / page.width,
-            static_cast<double>(region.y + region.h) / page.height,
+    return {static_cast<double>(region.x) / page_w,
+            static_cast<double>(region.y) / page_h,
+            static_cast<double>(region.x + region.w) / page_w,
+            static_cast<double>(region.y + region.h) / page_h,
             static_cast<double>(region.tx),
             static_cast<double>(region.ty),
             source.width > 0 ? static_cast<double>(region.tw) / source.width : 0,
@@ -749,9 +766,10 @@ void GameAssets::texture_texel_size(int id, double frame, double &width, double 
     const int page_id = regions_[region_index].region.page;
     if (page_id < 0 || static_cast<std::size_t>(page_id) >= pages_.size())
         return;
-    const auto &page = load_page(page_id);
-    width = page.width > 0 ? 1.0 / page.width : 0.0;
-    height = page.height > 0 ? 1.0 / page.height : 0.0;
+    int page_w = 0, page_h = 0;
+    (void)page_dimensions(page_id, page_w, page_h);
+    width = page_w > 0 ? 1.0 / page_w : 0.0;
+    height = page_h > 0 ? 1.0 / page_h : 0.0;
 }
 int GameAssets::duplicate_sprite(int id) {
     if (!sprite_exists(id) || dynamic_sprite_count_ >= max_dynamic_sprites_ ||
@@ -1058,6 +1076,64 @@ std::optional<GameAssets::TileSource> GameAssets::background_tile_source(
         return std::nullopt;
     return TileSource{x, y, tileset.width, tileset.height};
 }
+bool GameAssets::page_dimensions(int id, int &width, int &height) {
+    auto &page = pages_.at(static_cast<std::size_t>(id));
+    if (page.width > 0 && page.height > 0) {
+        width = page.width;
+        height = page.height;
+        return true;
+    }
+    if (page.format == TextureFormat::png && page.external_file.empty()) {
+        if (const auto *txtr = package_.find_chunk("TXTR")) {
+            const auto chunk_end = txtr->data_offset + txtr->size;
+            if (page.png <= chunk_end && chunk_end - page.png >= 24) {
+                const auto ihdr = package_.read_bytes(page.png, 24);
+                if (ihdr[0] == 0x89 && ihdr[1] == 'P' && ihdr[2] == 'N' && ihdr[3] == 'G' &&
+                    ihdr[4] == 0x0d && ihdr[5] == 0x0a && ihdr[6] == 0x1a && ihdr[7] == 0x0a &&
+                    ihdr[12] == 'I' && ihdr[13] == 'H' && ihdr[14] == 'D' && ihdr[15] == 'R') {
+                    const auto be32 = [](const std::uint8_t *p) noexcept -> std::size_t {
+                        return (static_cast<std::size_t>(p[0]) << 24) |
+                               (static_cast<std::size_t>(p[1]) << 16) |
+                               (static_cast<std::size_t>(p[2]) << 8) |
+                               static_cast<std::size_t>(p[3]);
+                    };
+                    const auto pw = be32(ihdr.data() + 16);
+                    const auto ph = be32(ihdr.data() + 20);
+                    if (pw > 0 && ph > 0 && pw <= 8192 && ph <= 8192) {
+                        page.width = width = static_cast<int>(pw);
+                        page.height = height = static_cast<int>(ph);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    const auto &loaded = load_page(id);
+    width = loaded.width;
+    height = loaded.height;
+    return width > 0 && height > 0;
+}
+#if REGML_WII
+bool GameAssets::ensure_wii_gpu_page(int page_id, std::uint64_t page_key, int &page_w, int &page_h) {
+    if (wii_gpu_has_cached_image(page_key) && page_dimensions(page_id, page_w, page_h))
+        return true;
+    if (page_dimensions(page_id, page_w, page_h) &&
+        (page_w > 1024 || page_h > 1024 ||
+         static_cast<std::size_t>(page_w) * static_cast<std::size_t>(page_h) * sizeof(std::uint32_t) >
+             page_cache_limit_)) {
+        return false;
+    }
+    const auto &page = load_page(page_id);
+    page_w = page.width;
+    page_h = page.height;
+    if (page_w > 0 && page_h > 0 && !page.pixels.empty()) {
+        wii_gpu_preload_image(page.pixels, page.width, 0, 0, page_w, page_h, page_key);
+        release_page_pixels(page_id, page);
+        return wii_gpu_has_cached_image(page_key);
+    }
+    return false;
+}
+#endif
 GameAssets::Page &GameAssets::load_page(int id) {
     auto &page = pages_.at(static_cast<std::size_t>(id));
     if (!page.pixels.empty()) {
@@ -1070,6 +1146,37 @@ GameAssets::Page &GameAssets::load_page(int id) {
         if (!scratch_page_.pixels.empty())
             release_scratch_page();
     }
+    const bool is_png = page.format == TextureFormat::png;
+#if REGML_WII
+    if (is_png && page.external_file.empty()) {
+        const auto *chunk = package_.find_chunk("TXTR");
+        const auto chunk_end = chunk->data_offset + chunk->size;
+        if (page.png <= chunk_end && chunk_end - page.png >= 24) {
+            const auto ihdr = package_.read_bytes(page.png, 24);
+            if (ihdr[0] == 0x89 && ihdr[1] == 'P' && ihdr[2] == 'N' && ihdr[3] == 'G' &&
+                ihdr[4] == 0x0d && ihdr[5] == 0x0a && ihdr[6] == 0x1a && ihdr[7] == 0x0a &&
+                ihdr[12] == 'I' && ihdr[13] == 'H' && ihdr[14] == 'D' && ihdr[15] == 'R') {
+                const auto pw = static_cast<std::size_t>(read_be32(ihdr.data() + 16));
+                const auto ph = static_cast<std::size_t>(read_be32(ihdr.data() + 20));
+                if (pw > 0 && ph > 0 && pw <= 8192 && ph <= 8192) {
+                    page.width = static_cast<int>(pw);
+                    page.height = static_cast<int>(ph);
+                    const auto est_bytes = pw * ph * sizeof(std::uint32_t);
+                    const auto needed =
+                        est_bytes + std::min<std::size_t>(est_bytes, 8ULL * 1024 * 1024) + 2ULL * 1024 * 1024;
+                    if (est_bytes > page_cache_limit_ && wii_available_memory_bytes() < needed) {
+                        evict_cpu_caches();
+                        if (wii_available_memory_bytes() < needed)
+                            return page;
+                    }
+                }
+            }
+        }
+    }
+#endif
+#if REGML_WII || REGML_LOW_MEMORY
+    try {
+#endif
     png_image image{};
     struct Guard {
         png_image &image;
@@ -1082,7 +1189,6 @@ GameAssets::Page &GameAssets::load_page(int id) {
     DecodedQoi qoi;
     std::vector<std::uint8_t> png_bytes;
     std::size_t width = 0, height = 0;
-    const bool is_png = page.format == TextureFormat::png;
     if (is_png) {
         if (!page.external_file.empty()) {
             image.version = PNG_IMAGE_VERSION;
@@ -1158,9 +1264,22 @@ GameAssets::Page &GameAssets::load_page(int id) {
         width = static_cast<std::size_t>(qoi.width);
         height = static_cast<std::size_t>(qoi.height);
     }
+    page.width = static_cast<int>(width);
+    page.height = static_cast<int>(height);
     const auto decoded_size = width * height * sizeof(std::uint32_t);
     if (decoded_size > 16ULL * 1024 * 1024)
         throw Error(ErrorKind::unsupported, "texture page exceeds Wii decode limit", page.png);
+#if REGML_WII
+    if (is_png && decoded_size > page_cache_limit_) {
+        const auto needed =
+            decoded_size + std::min<std::size_t>(decoded_size, 4ULL * 1024 * 1024) + 2ULL * 1024 * 1024;
+        if (wii_available_memory_bytes() < needed) {
+            evict_cpu_caches();
+            if (wii_available_memory_bytes() < needed)
+                return page;
+        }
+    }
+#endif
     const bool oversized_for_cache = page_cache_limit_ != 0 && decoded_size > page_cache_limit_;
     std::vector<std::uint32_t> pixels;
     if (oversized_for_cache) {
@@ -1204,16 +1323,17 @@ GameAssets::Page &GameAssets::load_page(int id) {
             }
         }
     }
-    pixels.resize(width * height);
     if (is_png) {
+        pixels.resize(width * height);
         if (!png_image_finish_read(&image, nullptr, reinterpret_cast<unsigned char *>(pixels.data()), 0,
                                    nullptr))
             throw Error(ErrorKind::malformed,
                         std::string("texture PNG decode failed") +
                             (image.message[0] ? ": " + std::string(image.message) : ""),
                         page.png);
-    } else
-        std::copy(qoi.pixels.begin(), qoi.pixels.end(), pixels.begin());
+    } else {
+        pixels = std::move(qoi.pixels);
+    }
     if (oversized_for_cache) {
         scratch_page_.width = static_cast<int>(width);
         scratch_page_.height = static_cast<int>(height);
@@ -1239,18 +1359,55 @@ GameAssets::Page &GameAssets::load_page(int id) {
             return scratch_page_;
         }
     }
-    page.width = static_cast<int>(width);
-    page.height = static_cast<int>(height);
     page.pixels = std::move(pixels);
     page.last_used = ++page_cache_clock_;
     page_cache_bytes_ += allocation_bytes;
     return page;
+#if REGML_WII || REGML_LOW_MEMORY
+    } catch (const std::bad_alloc &) {
+        evict_cpu_caches();
+        return page;
+    }
+#endif
 }
 void GameAssets::release_scratch_page() noexcept {
     std::vector<std::uint32_t>().swap(scratch_page_.pixels);
     scratch_page_.width = scratch_page_.height = 0;
     scratch_page_id_ = -1;
     scratch_region_valid_ = false;
+}
+void GameAssets::release_page_pixels(int id, const Page &page) noexcept {
+    if (&page == &scratch_page_) {
+        release_scratch_page();
+        return;
+    }
+    if (id >= 0 && static_cast<std::size_t>(id) < pages_.size()) {
+        auto &stored = pages_[static_cast<std::size_t>(id)];
+        if (&page == &stored && !stored.generated && !stored.pixels.empty()) {
+            const auto bytes = stored.pixels.capacity() * sizeof(std::uint32_t);
+            page_cache_bytes_ = page_cache_bytes_ >= bytes ? page_cache_bytes_ - bytes : 0;
+            std::vector<std::uint32_t>().swap(stored.pixels);
+        }
+    }
+}
+void GameAssets::release_scratch_region() noexcept {
+    if (!scratch_region_.pixels.empty())
+        std::vector<std::uint32_t>().swap(scratch_region_.pixels);
+    scratch_region_.width = 0;
+    scratch_region_.height = 0;
+    scratch_region_valid_ = false;
+}
+void GameAssets::evict_cpu_caches() noexcept {
+    release_scratch_page();
+    release_scratch_region();
+    std::vector<std::uint32_t>().swap(page_buffer_);
+    for (auto &candidate : pages_) {
+        if (!candidate.generated && !candidate.pixels.empty())
+            std::vector<std::uint32_t>().swap(candidate.pixels);
+    }
+    page_cache_bytes_ = 0;
+    region_cache_.clear();
+    region_cache_bytes_ = 0;
 }
 void GameAssets::prefetch(int id) {
     const auto &spr = sprite(id);
@@ -1272,6 +1429,8 @@ void GameAssets::prefetch(int id, double frame) {
         return;
     int source_x = 0, source_y = 0;
     const auto &page = region_pixels(region, source_x, source_y);
+    if (page.pixels.empty())
+        return;
 #if REGML_PS2
     (void)ps2_gpu_prefetch_image(page.pixels, page.width, source_x, source_y, region.w, region.h,
                                  image_cache_key(region));
@@ -1284,7 +1443,7 @@ void GameAssets::prefetch(int id, double frame) {
 #endif
 }
 void GameAssets::gpu_preload_sprite(int id, double frame) {
-#if REGML_GLMODERN || REGML_GX2
+#if REGML_WII || REGML_GLMODERN || REGML_GX2
     if (!sprite_exists(id))
         return;
     const auto &spr = sprite(id);
@@ -1297,11 +1456,28 @@ void GameAssets::gpu_preload_sprite(int id, double frame) {
     if (region.page < 0 || static_cast<std::size_t>(region.page) >= pages_.size())
         return;
     const auto key = image_cache_key(region);
-#if REGML_GLMODERN
+#if REGML_WII
+    const auto page_key = (static_cast<std::uint64_t>(cache_generation_) << 32) |
+                          (static_cast<std::uint32_t>(region.page) + 1U);
+    if (wii_gpu_has_cached_image(page_key) || wii_gpu_has_cached_image(key))
+        return;
+    int page_w = 0, page_h = 0;
+    if (ensure_wii_gpu_page(region.page, page_key, page_w, page_h))
+        return;
+    int src_x = 0, src_y = 0;
+    const auto &reg_page = region_pixels(region, src_x, src_y);
+    if (reg_page.width > 0 && reg_page.height > 0 && !reg_page.pixels.empty()) {
+        wii_gpu_preload_image(reg_page.pixels, reg_page.width, src_x, src_y, region.w, region.h, key);
+        if (&reg_page == &scratch_region_)
+            release_scratch_region();
+    }
+#elif REGML_GLMODERN
     if (glmodern::gl_gpu_cached_image(region.w, region.h, 0, 0, 0, 0, 0, 0xffffff, 1.0, key))
         return;
     int source_x = 0, source_y = 0;
     const auto &page = region_pixels(region, source_x, source_y);
+    if (page.pixels.empty())
+        return;
     glmodern::gl_gpu_image(page.pixels, page.width, source_x, source_y,
                            region.w, region.h, 0, 0, 0, 0, 0, 0xffffff, 1.0, key);
 #elif REGML_GX2
@@ -1323,17 +1499,22 @@ bool GameAssets::prefetch_texture_group(std::string_view name) {
     if (!package_.texture_group_exists(name))
         return false;
     const auto page_ids = package_.texture_group_pages(name);
-#if REGML_GX2
+#if REGML_WII || REGML_GX2
     for (const auto page_id : page_ids) {
         if (page_id >= pages_.size())
             throw Error(ErrorKind::malformed, "texture group references an invalid page");
         const auto page_key = (static_cast<std::uint64_t>(cache_generation_) << 32) |
                               (static_cast<std::uint32_t>(page_id) + 1U);
+#if REGML_WII
+        int page_w = 0, page_h = 0;
+        (void)ensure_wii_gpu_page(static_cast<int>(page_id), page_key, page_w, page_h);
+#else
         if (gx2::gx2_gpu_has_cached_image(page_key))
             continue;
         const auto &page = load_page(static_cast<int>(page_id));
         if (page.width > 0 && page.height > 0 && !page.pixels.empty())
             gx2::gx2_gpu_preload_image(page.pixels, page.width, 0, 0, page.width, page.height, page_key);
+#endif
     }
     return true;
 #else
@@ -1472,15 +1653,16 @@ void GameAssets::draw_tile(Canvas &canvas,
     constexpr std::uint32_t flip_mask = 1U << 29;
     constexpr std::uint32_t rotate_mask = 1U << 30;
     const auto transform = tile_data & (mirror_mask | flip_mask | rotate_mask);
-#if REGML_GX2
+#if REGML_WII || REGML_GX2
     if (canvas.gpu_target() && !(transform & rotate_mask) && r.page >= 0 &&
         static_cast<std::size_t>(r.page) < pages_.size()) {
         if ((color >> 24) == 0 || sx == 0 || sy == 0)
             return;
-        const double dest_x = (draw_x - view_x_) * view_sx_ + port_x_;
-        const double dest_y = (draw_y - view_y_) * view_sy_ + port_y_;
-        const double dest_w = static_cast<double>(cut.w) * sx * view_sx_;
-        const double dest_h = static_cast<double>(cut.h) * sy * view_sy_;
+        const double scale = canvas.render_scale();
+        const double dest_x = ((draw_x - view_x_) * view_sx_ + port_x_) * scale;
+        const double dest_y = ((draw_y - view_y_) * view_sy_ + port_y_) * scale;
+        const double dest_w = static_cast<double>(cut.w) * sx * view_sx_ * scale;
+        const double dest_h = static_cast<double>(cut.h) * sy * view_sy_ * scale;
         if (dest_w == 0 || dest_h == 0)
             return;
         const double right_x = dest_x + dest_w, bottom_y = dest_y + dest_h;
@@ -1491,6 +1673,9 @@ void GameAssets::draw_tile(Canvas &canvas,
                               (static_cast<std::uint32_t>(r.page) + 1U);
         int page_w = pages_[static_cast<std::size_t>(r.page)].width;
         int page_h = pages_[static_cast<std::size_t>(r.page)].height;
+#if REGML_WII
+        const bool cached = ensure_wii_gpu_page(r.page, page_key, page_w, page_h);
+#else
         bool cached = gx2::gx2_gpu_has_cached_image(page_key);
         if (!cached || page_w <= 0 || page_h <= 0) {
             const auto &page = load_page(r.page);
@@ -1501,6 +1686,7 @@ void GameAssets::draw_tile(Canvas &canvas,
                 cached = true;
             }
         }
+#endif
         if (page_w > 0 && page_h > 0 && cached) {
             const float inv_w = 1.0f / static_cast<float>(page_w);
             const float inv_h = 1.0f / static_cast<float>(page_h);
@@ -1514,10 +1700,17 @@ void GameAssets::draw_tile(Canvas &canvas,
             const unsigned rgb = color & 0xffffffU;
             const unsigned tint = ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff);
             const double alpha = static_cast<double>(color >> 24) / 255.0;
+#if REGML_WII
+            if (wii_gpu_cached_sub_image(dest_x, dest_y, dest_w, dest_h,
+                                         u0, v0, u1, v1, tint, alpha, page_key)) {
+                return;
+            }
+#else
             if (gx2::gx2_gpu_cached_sub_image(dest_x, dest_y, dest_w, dest_h,
                                               u0, v0, u1, v1, tint, alpha, page_key)) {
                 return;
             }
+#endif
         }
     }
 #endif
@@ -1574,6 +1767,8 @@ void GameAssets::draw_tile(Canvas &canvas,
 
     int page_x = 0, page_y = 0;
     const auto &page = region_pixels(cut, page_x, page_y);
+    if (page.pixels.empty())
+        return;
     const unsigned tint = ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff);
     const double alpha = static_cast<double>(color >> 24) / 255;
     for (int dy = dest_top; dy < dest_bottom; ++dy) {
@@ -1664,9 +1859,9 @@ const GameAssets::Page &GameAssets::region_pixels(const Region &r, int &source_x
     const auto bytes = static_cast<std::size_t>(r.w) * static_cast<std::size_t>(r.h) * sizeof(std::uint32_t);
     const std::array<int, 5> key{r.page, r.x, r.y, r.w, r.h};
     if constexpr (page_cache_limit_ != 0) {
-        if (scratch_region_valid_ && scratch_region_key_ == key && !scratch_page_.pixels.empty()) {
+        if (scratch_region_valid_ && scratch_region_key_ == key && !scratch_region_.pixels.empty()) {
             source_x = source_y = 0;
-            return scratch_page_;
+            return scratch_region_;
         }
         if (const auto found = region_cache_.find(key); found != region_cache_.end()) {
             found->second.last_used = ++page_cache_clock_;
@@ -1688,20 +1883,41 @@ const GameAssets::Page &GameAssets::region_pixels(const Region &r, int &source_x
     cropped.height = r.h;
     cropped.last_used = ++page_cache_clock_;
     const auto &page = pages_.at(static_cast<std::size_t>(r.page));
-    if (page.format == TextureFormat::png && page.external_file.empty()) {
-        if (!scratch_page_.pixels.empty())
-            release_scratch_page();
-        cropped.pixels = read_png_region(package_, page.png, r.x, r.y, r.w, r.h);
-    } else {
-        const auto &source = load_page(r.page);
-        if (r.x < 0 || r.y < 0 || r.w < 0 || r.h < 0 || r.x + r.w > source.width || r.y + r.h > source.height)
-            throw Error(ErrorKind::malformed, "texture region outside page");
-        cropped.pixels.resize(static_cast<std::size_t>(r.w) * r.h);
-        for (int row = 0; row < r.h; ++row)
-            std::copy_n(source.pixels.begin() + static_cast<std::ptrdiff_t>(r.y + row) * source.width + r.x,
-                        r.w, cropped.pixels.begin() + static_cast<std::ptrdiff_t>(row) * r.w);
-        if (&source == &scratch_page_)
-            release_scratch_page();
+    try {
+        if (page.format == TextureFormat::png && page.external_file.empty()) {
+            if (!scratch_region_.pixels.empty())
+                release_scratch_region();
+            cropped.pixels = read_png_region(package_, page.png, r.x, r.y, r.w, r.h);
+        } else {
+            const auto &source = load_page(r.page);
+            if (r.x < 0 || r.y < 0 || r.w < 0 || r.h < 0 || r.x + r.w > source.width || r.y + r.h > source.height)
+                throw Error(ErrorKind::malformed, "texture region outside page");
+            if (source.pixels.empty())
+                return source;
+            cropped.pixels.resize(static_cast<std::size_t>(r.w) * r.h);
+            for (int row = 0; row < r.h; ++row)
+                std::copy_n(source.pixels.begin() + static_cast<std::ptrdiff_t>(r.y + row) * source.width + r.x,
+                            r.w, cropped.pixels.begin() + static_cast<std::ptrdiff_t>(row) * r.w);
+        }
+    } catch (const std::bad_alloc &) {
+        evict_cpu_caches();
+        try {
+            if (page.format == TextureFormat::png && page.external_file.empty()) {
+                cropped.pixels = read_png_region(package_, page.png, r.x, r.y, r.w, r.h);
+            } else {
+                const auto &source = load_page(r.page);
+                if (source.pixels.empty())
+                    return source;
+                cropped.pixels.resize(static_cast<std::size_t>(r.w) * r.h);
+                for (int row = 0; row < r.h; ++row)
+                    std::copy_n(source.pixels.begin() + static_cast<std::ptrdiff_t>(r.y + row) * source.width +
+                                    r.x,
+                                r.w, cropped.pixels.begin() + static_cast<std::ptrdiff_t>(row) * r.w);
+            }
+        } catch (const std::bad_alloc &) {
+            evict_cpu_caches();
+            return scratch_region_;
+        }
     }
     source_x = source_y = 0;
     if (bytes <= budget) {
@@ -1709,11 +1925,10 @@ const GameAssets::Page &GameAssets::region_pixels(const Region &r, int &source_x
         region_cache_bytes_ += entry->second.pixels.capacity() * sizeof(std::uint32_t);
         return entry->second;
     }
-    scratch_page_ = std::move(cropped);
-    scratch_page_id_ = -1;
+    scratch_region_ = std::move(cropped);
     scratch_region_key_ = key;
     scratch_region_valid_ = true;
-    return scratch_page_;
+    return scratch_region_;
 #else
     const auto &source = load_page(r.page);
     if (r.x < 0 || r.y < 0 || r.w < 0 || r.h < 0 || r.x + r.w > source.width || r.y + r.h > source.height)
@@ -1794,9 +2009,30 @@ void GameAssets::blit(Canvas &canvas,
 #if REGML_WII
         if (wii_gpu_cached_image(r.w, r.h, x, y, r.tw * sx, r.th * sy, angle, tint, alpha, key))
             return;
+        if (r.page >= 0 && static_cast<std::size_t>(r.page) < pages_.size()) {
+            const auto page_key = (static_cast<std::uint64_t>(cache_generation_) << 32) |
+                                  (static_cast<std::uint32_t>(r.page) + 1U);
+            int page_w = 0, page_h = 0;
+            if (ensure_wii_gpu_page(r.page, page_key, page_w, page_h) && page_w > 0 && page_h > 0) {
+                const float inv_w = 1.0f / static_cast<float>(page_w);
+                const float inv_h = 1.0f / static_cast<float>(page_h);
+                const float u0 = static_cast<float>(r.x) * inv_w;
+                const float v0 = static_cast<float>(r.y) * inv_h;
+                const float u1 = static_cast<float>(r.x + r.w) * inv_w;
+                const float v1 = static_cast<float>(r.y + r.h) * inv_h;
+                if (wii_gpu_cached_sub_image(x, y, r.tw * sx, r.th * sy,
+                                             u0, v0, u1, v1, tint, alpha, page_key, angle)) {
+                    return;
+                }
+            }
+        }
         const auto &page = region_pixels(r, source_x, source_y);
-        wii_gpu_image(page.pixels, page.width, source_x, source_y, r.w, r.h, x, y, r.tw * sx, r.th * sy,
-                      angle, tint, alpha, key);
+        if (!page.pixels.empty()) {
+            wii_gpu_image(page.pixels, page.width, source_x, source_y, r.w, r.h, x, y, r.tw * sx, r.th * sy,
+                          angle, tint, alpha, key);
+            if (&page == &scratch_region_)
+                release_scratch_region();
+        }
 #elif REGML_PS2
         if (ps2_gpu_cached_image(r.w, r.h, x, y, r.tw * sx, r.th * sy, angle, tint, alpha, key))
             return;
@@ -1850,6 +2086,8 @@ void GameAssets::blit(Canvas &canvas,
     }
 #endif
     const auto &page = region_pixels(r, source_x, source_y);
+    if (page.pixels.empty())
+        return;
 #if REGML_240P
     if (canvas.render_scale() < 1 && (std::fabs(sx) * r.tw < r.w || std::fabs(sy) * r.th < r.h)) {
         const double rad = angle * 3.141592653589793 / 180, cs = std::cos(rad), sn = std::sin(rad);
@@ -2233,6 +2471,8 @@ void GameAssets::draw_sprite_pos(
         return;
     int source_x = 0, source_y = 0;
     const auto &page = region_pixels(region, source_x, source_y);
+    if (page.pixels.empty())
+        return;
     const auto sample = [&](double u, double v) {
         if (!std::isfinite(u + v))
             throw Error(ErrorKind::vm, "nonfinite texture sample coordinate");
@@ -2342,6 +2582,8 @@ std::uint32_t GameAssets::sample_sprite(int id, double frame, double u, double v
     const double fx = pixel_x - x0, fy = pixel_y - y0;
     int source_x = 0, source_y = 0;
     const auto &page = region_pixels(r, source_x, source_y);
+    if (page.pixels.empty())
+        return 0;
     auto texel = [&](int x, int y) -> std::uint32_t {
         if (repeat) {
             x = (x % spr.width + spr.width) % spr.width;
@@ -2420,7 +2662,7 @@ void GameAssets::draw_sprite_part(Canvas &canvas,
     if (max_dx <= 0.0 || min_dx >= canvas.width() || max_dy <= 0.0 || min_dy >= canvas.height())
         return;
 
-#if REGML_GLMODERN || REGML_GX2
+#if REGML_WII || REGML_GLMODERN || REGML_GX2
     if (canvas.gpu_target() && r.tw > 0 && r.th > 0) {
         const auto base_key = image_cache_key(r);
         constexpr float kTexelInset = 0.01f;
@@ -2429,7 +2671,19 @@ void GameAssets::draw_sprite_part(Canvas &canvas,
         const float u1 = (static_cast<float>(ir - r.tx) - kTexelInset) / static_cast<float>(r.tw);
         const float v1 = (static_cast<float>(ib - r.ty) - kTexelInset) / static_cast<float>(r.th);
         const unsigned tint = ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff);
-#if REGML_GLMODERN
+#if REGML_WII
+        if (!wii_gpu_has_cached_image(base_key)) {
+            int src_x = 0, src_y = 0;
+            const auto &page = region_pixels(r, src_x, src_y);
+            if (!page.pixels.empty()) {
+                wii_gpu_preload_image(page.pixels, page.width, src_x, src_y, r.w, r.h, base_key);
+                if (&page == &scratch_page_)
+                    release_scratch_page();
+            }
+        }
+        if (wii_gpu_cached_sub_image(dest_x, dest_y, dest_w, dest_h, u0, v0, u1, v1, tint, alpha, base_key))
+            return;
+#elif REGML_GLMODERN
         if (glmodern::gl_gpu_cached_sub_image(dest_x, dest_y, dest_w, dest_h, u0, v0, u1, v1, tint, alpha, base_key))
             return;
 #elif REGML_GX2
@@ -2521,6 +2775,8 @@ void GameAssets::draw_sprite_general(Canvas &canvas,
 
     int page_x = 0, page_y = 0;
     const auto &page = region_pixels(region, page_x, page_y);
+    if (page.pixels.empty())
+        return;
     const double radians = angle * 3.14159265358979323846 / 180.0;
     const double cosine = std::cos(radians), sine = std::sin(radians);
     const double screen_x =
@@ -2747,7 +3003,7 @@ void GameAssets::draw_text(Canvas &canvas,
         }
     }
 #endif
-#if REGML_GX2
+#if REGML_WII || REGML_GX2
     if (canvas.gpu_target() && !f.page_per_glyph && angle == 0 && sx > 0 && sy > 0 && view_sx_ > 0 &&
         view_sy_ > 0 && alpha > 0 && !text.empty() && atlas.page >= 0 &&
         static_cast<std::size_t>(atlas.page) < pages_.size()) {
@@ -2755,6 +3011,9 @@ void GameAssets::draw_text(Canvas &canvas,
                               (static_cast<std::uint32_t>(atlas.page) + 1U);
         int page_w = pages_[static_cast<std::size_t>(atlas.page)].width;
         int page_h = pages_[static_cast<std::size_t>(atlas.page)].height;
+#if REGML_WII
+        const bool cached = ensure_wii_gpu_page(atlas.page, page_key, page_w, page_h);
+#else
         bool cached = gx2::gx2_gpu_has_cached_image(page_key);
         if (!cached || page_w <= 0 || page_h <= 0) {
             const auto &page = load_page(atlas.page);
@@ -2765,6 +3024,7 @@ void GameAssets::draw_text(Canvas &canvas,
                 cached = true;
             }
         }
+#endif
         if (page_w > 0 && page_h > 0 && cached) {
             const unsigned tint = ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff);
             const float inv_w = 1.0f / static_cast<float>(page_w);
@@ -2792,8 +3052,18 @@ void GameAssets::draw_text(Canvas &canvas,
                     const float v0 = static_cast<float>(atlas.y + g.y) * inv_h;
                     const float u1 = static_cast<float>(atlas.x + g.x + g.w) * inv_w;
                     const float v1 = static_cast<float>(atlas.y + g.y + g.h) * inv_h;
+#if REGML_WII
+                    if (!wii_gpu_cached_sub_image(draw_x, draw_y, draw_w, draw_h,
+                                                  u0, v0, u1, v1, tint, alpha, page_key)) {
+                        Region r{atlas.x + g.x, atlas.y + g.y, g.w, g.h, 0, 0, g.w, g.h, atlas.page};
+                        r.alpha_mode = g.alpha_mode;
+                        blit(canvas, r, x + ox, y + oy, sx, sy, 0, color, alpha);
+                        g.alpha_mode = r.alpha_mode;
+                    }
+#else
                     gx2::gx2_gpu_cached_sub_image(draw_x, draw_y, draw_w, draw_h,
                                                   u0, v0, u1, v1, tint, alpha, page_key);
+#endif
                 }
                 lx += g.shift;
             }

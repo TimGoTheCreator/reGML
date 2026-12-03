@@ -51,6 +51,7 @@ public:
                    float v1,
                    std::uint32_t rgba,
                    float angle_degrees = 0.0f);
+    void draw_quad_corners(const GX2Texture *texture, const std::array<Gx2Vertex, 4> &vertices);
     void draw_triangle(float x1,
                        float y1,
                        float x2,
@@ -66,8 +67,12 @@ public:
     void set_blend_mode(int src_rgb, int dst_rgb, int src_a, int dst_a, int eq_rgb = 0, int eq_a = 0);
     void set_alpha_test(bool enabled, float ref = 0.0f);
     void set_color_mask(bool r, bool g, bool b, bool a);
+    void set_shader(int shader_id);
 
     [[nodiscard]] bool is_active() const noexcept { return in_begin_; }
+    [[nodiscard]] std::size_t vertex_count() const noexcept { return batch_count_; }
+    [[nodiscard]] std::size_t quad_count() const noexcept { return batch_count_ / 6; }
+    [[nodiscard]] const GX2Texture *current_texture() const noexcept { return current_texture_; }
     [[nodiscard]] bool blend_enabled() const noexcept { return blend_state_.enabled; }
     [[nodiscard]] bool is_default_alpha_blend() const noexcept {
         return blend_state_.enabled &&
@@ -82,6 +87,9 @@ public:
     void forget_texture(const GX2Texture *tex) noexcept {
         if (last_bound_texture_ == tex) {
             last_bound_texture_ = nullptr;
+        }
+        if (current_texture_ == tex) {
+            current_texture_ = nullptr;
         }
     }
 
@@ -108,6 +116,7 @@ private:
     };
 
     void ensure_space(std::size_t vertices_needed, const GX2Texture *texture);
+    void bind_default_shader_state();
     void apply_blend_state();
     void apply_color_mask();
     void apply_alpha_test();
@@ -172,6 +181,7 @@ private:
     bool alpha_test_dirty_ = true;
 
     bool in_begin_ = false;
+    int custom_shader_id_ = -1;
     std::size_t draw_call_count_ = 0;
 };
 

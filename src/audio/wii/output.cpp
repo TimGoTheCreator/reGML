@@ -13,11 +13,11 @@
 
 namespace regml {
 namespace {
-constexpr std::size_t block_frames = 1024;
+constexpr std::size_t block_frames = 2048;
 constexpr std::size_t block_samples = block_frames * 2;
 constexpr std::size_t dma_bytes = block_samples * sizeof(std::int16_t);
 constexpr std::size_t buffer_count = 4;
-constexpr std::size_t worker_stack_size = 32 * 1024;
+constexpr std::size_t worker_stack_size = 64 * 1024;
 
 enum class BufferState : unsigned { free, filling, ready, playing };
 static_assert(std::atomic<BufferState>::is_always_lock_free);
@@ -71,8 +71,9 @@ struct WiiAudioOutput::Impl {
             AUDIO_InitDMA(address(silence.data()), static_cast<u32>(dma_bytes));
 
             running.store(true, std::memory_order_release);
+            // Run below main thread priority (64) so SD/Vorbis decoding in fill_one() never starves the main loop.
             if (LWP_CreateThread(&worker, &Impl::worker_entry, this, worker_stack.data(),
-                                 static_cast<u32>(worker_stack.size()), 80) < 0) {
+                                 static_cast<u32>(worker_stack.size()), 48) < 0) {
                 throw Error(ErrorKind::io, "Wii audio worker thread could not be created");
             }
             worker_started = true;
@@ -114,6 +115,7 @@ struct WiiAudioOutput::Impl {
             if (!self.running.load(std::memory_order_acquire))
                 break;
             self.fill_one();
+            LWP_YieldThread();
         }
         return nullptr;
     }

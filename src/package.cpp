@@ -197,6 +197,92 @@ std::size_t Package::list_count(const Chunk &c, LoadLimits limits) const {
 void Package::parse_strings(const Chunk &c, LoadLimits limits) {
     const auto count = list_count(c, limits);
     const auto records_start = c.data_offset + 4 + 4 * count;
+#if REGML_WII || REGML_LOW_MEMORY
+    if (bytes_.empty()) {
+        if (count == 0)
+            return;
+        auto pointer_bytes = read_bytes(c.data_offset + 4, 4 * count);
+        const BinaryView ptr_table(pointer_bytes, c.data_offset + 4);
+        strings_.reserve(count);
+        string_lookup_.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto absolute_pointer = static_cast<std::size_t>(ptr_table.u32(i * 4));
+            if (absolute_pointer < c.data_offset)
+                throw Error(ErrorKind::malformed, "STRG pointer precedes its chunk", absolute_pointer);
+            if (absolute_pointer < records_start)
+                throw Error(ErrorKind::malformed, "STRG pointer targets the pointer table",
+                            c.data_offset + 4 + i * 4);
+            const auto local_pointer = absolute_pointer - c.data_offset;
+            if (local_pointer > c.size || c.size - local_pointer < 4)
+                throw Error(ErrorKind::malformed, "STRG reference leaves its chunk", absolute_pointer);
+            if (absolute_pointer > std::numeric_limits<std::uint32_t>::max() ||
+                absolute_pointer > std::numeric_limits<std::uint32_t>::max() - 4 ||
+                i > std::numeric_limits<std::uint32_t>::max())
+                throw Error(ErrorKind::unsupported, "STRG entry exceeds 32-bit address range",
+                            absolute_pointer);
+            strings_.push_back({static_cast<std::uint32_t>(absolute_pointer), 0});
+            string_lookup_.push_back(static_cast<std::uint32_t>(i));
+        }
+        std::vector<std::uint8_t>{}.swap(pointer_bytes);
+        std::sort(string_lookup_.begin(), string_lookup_.end(),
+                  [&](std::uint32_t left, std::uint32_t right) {
+                      return strings_[left].record_offset < strings_[right].record_offset;
+                  });
+        std::vector<std::uint8_t> window(65536);
+        std::size_t win_start = 0, win_end = 0;
+        const std::size_t chunk_end = c.data_offset + c.size;
+        auto read_window = [&](std::size_t abs_offset, std::uint8_t *dst, std::size_t len) {
+            if (len == 0)
+                return;
+            if (abs_offset >= win_start && abs_offset <= win_end && len <= win_end - abs_offset) {
+                std::copy_n(window.data() + (abs_offset - win_start), len, dst);
+                return;
+            }
+            if (len <= window.size()) {
+                const std::size_t avail = std::min(window.size(), chunk_end - abs_offset);
+                read_into(abs_offset, std::span<std::uint8_t>(window.data(), avail));
+                win_start = abs_offset;
+                win_end = abs_offset + avail;
+                std::copy_n(window.data(), len, dst);
+                return;
+            }
+            read_into(abs_offset, std::span<std::uint8_t>(dst, len));
+        };
+        std::size_t compact_size = 0;
+        for (const auto idx : string_lookup_) {
+            auto &record = strings_[idx];
+            const auto abs_ptr = static_cast<std::size_t>(record.record_offset);
+            const auto local_pointer = abs_ptr - c.data_offset;
+            std::array<std::uint8_t, 4> len_buf{};
+            read_window(abs_ptr, len_buf.data(), len_buf.size());
+            const auto length = static_cast<std::size_t>(BinaryView(len_buf, abs_ptr).u32(0));
+            if (length > c.size - local_pointer - 4 || c.size - local_pointer - 4 - length < 1)
+                throw Error(ErrorKind::malformed, "STRG reference leaves its chunk", abs_ptr);
+            std::uint8_t nul = 1;
+            read_window(abs_ptr + 4 + length, &nul, 1);
+            if (nul != 0)
+                throw Error(ErrorKind::malformed, "STRG string has no NUL terminator", abs_ptr + 4 + length);
+            if (length > std::numeric_limits<std::uint32_t>::max())
+                throw Error(ErrorKind::unsupported, "STRG entry exceeds 32-bit address range", abs_ptr);
+            if (length + 1 > std::numeric_limits<std::size_t>::max() - compact_size)
+                throw Error(ErrorKind::unsupported, "STRG strings exceed addressable memory", abs_ptr);
+            record.length = static_cast<std::uint32_t>(length);
+            compact_size += length + 1;
+        }
+        string_data_.resize(compact_size);
+        string_data_offsets_.resize(count);
+        std::size_t write_pos = 0;
+        for (const auto idx : string_lookup_) {
+            const auto &record = strings_[idx];
+            string_data_offsets_[idx] = write_pos;
+            const auto len_with_nul = static_cast<std::size_t>(record.length) + 1;
+            read_window(static_cast<std::size_t>(record.record_offset) + 4,
+                        reinterpret_cast<std::uint8_t *>(string_data_.data() + write_pos), len_with_nul);
+            write_pos += len_with_nul;
+        }
+        return;
+    }
+#endif
     std::vector<std::uint8_t> file_chunk;
     std::span<const std::uint8_t> chunk_bytes;
     if (bytes_.empty()) {
@@ -352,13 +438,13 @@ void Package::parse_code(const Chunk &c, LoadLimits limits) {
             throw Error(ErrorKind::malformed, "CODE entry targets the pointer table", c.data_offset + field);
         if (local_pointer > c.size || header_size > c.size - local_pointer)
             throw Error(ErrorKind::malformed, "CODE reference leaves its chunk", absolute_pointer);
-        std::vector<std::uint8_t> header_storage;
+        std::array<std::uint8_t, 20> header_storage{};
         std::span<const std::uint8_t> header_view;
         if (!bytes_.empty())
             header_view = std::span<const std::uint8_t>(bytes_).subspan(absolute_pointer, header_size);
         else {
-            header_storage = read_bytes(absolute_pointer, header_size);
-            header_view = header_storage;
+            read_into(absolute_pointer, std::span<std::uint8_t>(header_storage.data(), header_size));
+            header_view = std::span<const std::uint8_t>(header_storage.data(), header_size);
         }
         const BinaryView data(header_view, absolute_pointer);
         CodeEntry entry;

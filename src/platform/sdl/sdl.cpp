@@ -1234,6 +1234,9 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
         if (video_window && !options.hidden)
             video_window->show_error_reporter(title, report);
 #elif REGML_WII || REGML_PS2
+#if REGML_WII
+        report_wii_memory("error: " + std::string(title) + ": " + std::string(report));
+#endif
         if (video_window && !options.hidden) {
             Canvas error_canvas(640, 480);
             draw_console_error(error_canvas, title, report);
@@ -1423,7 +1426,7 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
             trace_stage("delay", &session);
             const auto frame_time = std::chrono::duration<double>(1.0 / (session.speed() * speed_multiplier));
             next += std::chrono::duration_cast<std::chrono::steady_clock::duration>(frame_time);
-#if !REGML_PS2
+#if !REGML_PS2 && !REGML_WII
             if (!options.hidden) {
                 // skip missed frames instead of racing through the backlog
                 next = std::max(next, std::chrono::steady_clock::now());

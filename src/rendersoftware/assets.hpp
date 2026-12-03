@@ -252,6 +252,7 @@ class GameAssets {
     std::vector<std::uint8_t> mask_data_;
     std::vector<Page> pages_;
     Page scratch_page_;
+    Page scratch_region_;
     int scratch_page_id_ = -1;
     std::array<int, 5> scratch_region_key_{};
     bool scratch_region_valid_ = false;
@@ -270,8 +271,8 @@ class GameAssets {
     static constexpr std::size_t page_cache_limit_ = 1ULL * 1024 * 1024;
     static constexpr std::size_t region_cache_limit_ = 1ULL * 1024 * 1024;
 #elif REGML_WII
-    static constexpr std::size_t page_cache_limit_ = 4ULL * 1024 * 1024;
-    static constexpr std::size_t region_cache_limit_ = 1ULL * 1024 * 1024;
+    static constexpr std::size_t page_cache_limit_ = 2ULL * 1024 * 1024;
+    static constexpr std::size_t region_cache_limit_ = 512ULL * 1024;
 #elif REGML_WIIU
     // Wii U has enough memory to retain large decoded texture pages. A tiny
     // low-memory cache repeatedly inflates the same font atlas once per glyph
@@ -308,8 +309,15 @@ class GameAssets {
     [[nodiscard]] std::uint32_t find_region_index(std::size_t pointer) const noexcept;
     [[nodiscard]] const Region *find_region(std::size_t pointer) const noexcept;
     std::uint64_t image_cache_key(const Region &region) const noexcept;
+    bool page_dimensions(int id, int &width, int &height);
+#if REGML_WII
+    bool ensure_wii_gpu_page(int page_id, std::uint64_t page_key, int &page_w, int &page_h);
+#endif
     Page &load_page(int id);
     void release_scratch_page() noexcept;
+    void release_scratch_region() noexcept;
+    void release_page_pixels(int id, const Page &page) noexcept;
+    void evict_cpu_caches() noexcept;
     void blit(Canvas &canvas,
               const Region &r,
               double x,

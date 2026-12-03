@@ -24,6 +24,7 @@
 #include "gx2/gx2_gpu.hpp"
 #endif
 #if REGML_WII
+#include "platform/wii/gpu.hpp"
 #include "platform/wii/host.hpp"
 #endif
 #if REGML_PS2
@@ -162,6 +163,9 @@ template <class Factory> auto load_stage(std::string_view name, Factory factory)
     try {
         return factory();
     } catch (const std::bad_alloc &) {
+#if REGML_WII
+        report_wii_memory(name);
+#endif
         throw Error(ErrorKind::io, "out of memory while loading " + std::string(name));
     }
 }
@@ -1045,7 +1049,18 @@ struct GameSession::Impl {
         assets.view(0, 0, scale_x, scale_y, 0, 0);
     }
     void bind_gpu_target(Canvas &target) {
-#if REGML_GLMODERN
+#if REGML_WII
+        if (!canvas.gpu_target())
+            return;
+        if (&target == &canvas) {
+            wii_gpu_surface_bind(0, canvas.width(), canvas.height());
+            return;
+        }
+        if (target.gpu_surface_id() == 0)
+            target.enable_gpu_surface();
+        if (target.gpu_surface_id() != 0)
+            wii_gpu_surface_bind(target.gpu_surface_id(), target.width(), target.height());
+#elif REGML_GLMODERN
         if (!canvas.gpu_target())
             return;
         if (&target == &canvas) {
@@ -1510,7 +1525,10 @@ struct GameSession::Impl {
         }
     }
     bool ensure_gpu_shader_compiled(int shader) {
-#if REGML_GLMODERN
+#if REGML_WII
+        (void)shader;
+        return false;
+#elif REGML_GLMODERN
         if (!canvas.gpu_target() || shader < 0 || static_cast<std::size_t>(shader) >= shaders.size())
             return false;
         if (glmodern::gl_gpu_shader_is_compiled(shader))
@@ -1532,7 +1550,10 @@ struct GameSession::Impl {
 #endif
     }
     bool shader_is_supported(int shader) {
-#if REGML_GLMODERN || REGML_GX2
+#if REGML_WII
+        if (canvas.gpu_target())
+            return false;
+#elif REGML_GLMODERN || REGML_GX2
         if (canvas.gpu_target())
             return ensure_gpu_shader_compiled(shader);
 #endif
@@ -1550,7 +1571,12 @@ struct GameSession::Impl {
         }
     }
     void configure_shader(Canvas &target) {
-#if REGML_GLMODERN
+#if REGML_WII
+        if (target.gpu_target()) {
+            target.pixel_shader(nullptr);
+            return;
+        }
+#elif REGML_GLMODERN
         if (target.gpu_target()) {
             target.pixel_shader(nullptr);
             if (active_shader >= 0 && ensure_gpu_shader_compiled(active_shader)) {
@@ -1835,6 +1861,9 @@ struct GameSession::Impl {
                 if (code >= 0)
                     global_initializers.push_back(code);
             }
+#if REGML_WII || REGML_LOW_MEMORY
+            load_chunks.erase("GLOB");
+#endif
         }
         const std::size_t object_field_shift = package.find_chunk("FEAT") ? 4 : 0;
         for (auto p : list(sc->data_offset, *sc)) {
@@ -1847,7 +1876,10 @@ struct GameSession::Impl {
             scripts.push_back(id);
             script_names.emplace(name, id);
         }
-        if (const auto *chunk = package.find_chunk("PATH"))
+#if REGML_WII || REGML_LOW_MEMORY
+        load_chunks.erase("SCPT");
+#endif
+        if (const auto *chunk = package.find_chunk("PATH")) {
             for (auto p : list(chunk->data_offset, *chunk)) {
                 const auto header = record(p, *chunk, 20);
                 Path path;
@@ -1868,6 +1900,10 @@ struct GameSession::Impl {
                 rebuild_path(path);
                 paths.push_back(std::move(path));
             }
+#if REGML_WII || REGML_LOW_MEMORY
+            load_chunks.erase("PATH");
+#endif
+        }
         for (auto p : list(ob->data_offset, *ob)) {
             auto r = record(p, *ob, 80 + object_field_shift);
             Object o;
@@ -1911,6 +1947,9 @@ struct GameSession::Impl {
                       });
             objects.push_back(std::move(o));
         }
+#if REGML_WII || REGML_LOW_MEMORY
+        load_chunks.erase("OBJT");
+#endif
         for (auto &object : objects) {
             const Object *definition = &object;
             for (std::size_t guard = 0; definition && guard < objects.size(); ++guard) {
@@ -1973,7 +2012,7 @@ struct GameSession::Impl {
             order.push_back(id);
         }
         // world data is already in structs, so drop the old chunks and save some Wii RAM
-        load_chunks.clear();
+        std::unordered_map<std::string, std::vector<std::uint8_t>>{}.swap(load_chunks);
     }
     void load_room_payload(Room &room) {
         if (room.payload_loaded)
@@ -3154,6 +3193,8 @@ struct GameSession::Impl {
         if (current_room >= 0) {
             auto &previous_room = rooms[static_cast<std::size_t>(current_room)];
             std::vector<Placement>{}.swap(previous_room.instances);
+            std::vector<RoomLayer>{}.swap(previous_room.layers);
+            std::unordered_map<int, std::size_t>{}.swap(previous_room.layer_indices);
             VariableStore{}.swap(previous_room.views);
             std::vector<Background>{}.swap(previous_room.backgrounds);
             std::vector<Tile>{}.swap(previous_room.tiles);
@@ -10267,6 +10308,10 @@ struct GameSession::Impl {
                     this->canvas = Canvas(width, height, true);
                     if (was_gpu)
                         this->canvas.gpu_target(true);
+#if REGML_WII
+                    if (was_gpu && surface_target == 0)
+                        wii_gpu_set_viewport(this->canvas.width(), this->canvas.height());
+#endif
                     configure_blend(this->canvas);
                     this->canvas.color_write_enable(color_write_enable[0], color_write_enable[1],
                                                     color_write_enable[2], color_write_enable[3]);
@@ -12799,7 +12844,11 @@ struct GameSession::Impl {
                 return std::monostate{};
             }
             if (name == "shaders_are_supported")
+#if REGML_WII
+                return !this->canvas.gpu_target() && shoujo_shader >= 0;
+#else
                 return this->canvas.gpu_target() || shoujo_shader >= 0;
+#endif
             if (name == "shader_is_compiled")
                 return shader_is_supported(static_cast<int>(n(0)));
             if (name == "shader_get_uniform" || name == "shader_get_sampler_index")
@@ -12820,7 +12869,9 @@ struct GameSession::Impl {
             }
             if (name.starts_with("shader_set_uniform_")) {
                 set_shader_uniform_values(args);
-#if REGML_GLMODERN
+#if REGML_WII
+                // Wii GX uses fixed-function TEV and does not execute GLSL uniforms.
+#elif REGML_GLMODERN
                 if (this->canvas.gpu_target() && active_shader >= 0 && !args.empty()) {
                     const auto handle = number(args[0]);
                     if (const auto found = shader_uniforms.find(handle);
@@ -12859,7 +12910,9 @@ struct GameSession::Impl {
                         (sprite_textures.contains(texture) || (texture_surfaces.contains(texture) &&
                                                                surface_exists(texture_surfaces.at(texture))))) {
                         shader_texture_stages[sampler] = texture;
-#if REGML_GLMODERN
+#if REGML_WII
+                        // Wii GX uses fixed-function TEV and does not bind GLSL sampler stages.
+#elif REGML_GLMODERN
                         if (this->canvas.gpu_target() && active_shader >= 0 &&
                             uniform->second.shader == active_shader) {
                             if (const auto spr_it = sprite_textures.find(texture);
@@ -13417,6 +13470,14 @@ struct GameSession::Impl {
                 last_logic_ms = std::chrono::duration<double, std::milli>(draw_start - profile_start).count();
             }
             const auto clear_color = rooms.at(static_cast<std::size_t>(current_room)).color;
+#if REGML_WII
+            if (frame == 0)
+                report_wii_memory("frame0-draw");
+            if (canvas.gpu_target()) {
+                wii_gpu_set_frame_number(frame);
+                wii_gpu_set_viewport(canvas.width(), canvas.height());
+            }
+#endif
             bind_gpu_target(canvas);
             canvas.clear(clear_color);
             if (number(engine.at("view_enabled")) != 0 && number(engine.at("view_visible[0]")) != 0) {
@@ -14032,6 +14093,11 @@ struct GameSession::Impl {
             ps2_oom_trace(allocation_stage, frame, map_entries);
             throw Error(ErrorKind::io, "out of memory");
 #else
+#if REGML_WII
+            linked.release_programs();
+            std::unordered_map<std::string, std::vector<std::uint8_t>>{}.swap(load_chunks);
+            report_wii_memory(allocation_stage);
+#endif
             throw Error(ErrorKind::io, "out of memory during " + std::string(allocation_stage));
 #endif
         } catch (const std::exception &error) {
@@ -14060,7 +14126,12 @@ void GameSession::tick(const KeyboardState &h, const KeyboardState &p) {
         const auto profile = impl_->profile_tick_timing;
         const auto gamepad = impl_->gamepad;
         const bool was_gpu = impl_->canvas.gpu_target();
-#if REGML_GLMODERN
+#if REGML_WII
+        if (was_gpu) {
+            wii_gpu_flush();
+            wii_gpu_presented();
+        }
+#elif REGML_GLMODERN
         if (was_gpu) {
             glmodern::gl_gpu_flush();
             glmodern::gl_gpu_presented();
@@ -14082,10 +14153,7 @@ void GameSession::tick(const KeyboardState &h, const KeyboardState &p) {
         auto next = std::make_unique<Impl>(path, seed, save_directory, gamepad);
         next->profile_tick_timing = profile;
         next->canvas.profile_text(profile);
-#if REGML_GLMODERN
-        if (was_gpu)
-            next->canvas.gpu_target(true);
-#elif REGML_GX2
+#if REGML_WII || REGML_GLMODERN || REGML_GX2
         if (was_gpu)
             next->canvas.gpu_target(true);
 #else
