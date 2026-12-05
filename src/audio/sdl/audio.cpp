@@ -418,8 +418,8 @@ struct GameAudio::Stream {
                     samples[i * static_cast<std::size_t>(channels) + static_cast<std::size_t>(c)] = pcm[c][i];
         }
 #else
-        if (frame < begin || (!stream_eof && count > 1 && frame >= begin + count - 1) ||
-            (stream_eof && frame >= begin + count) || count == 0) {
+        if (count == 0 || frame < begin || (!stream_eof && frame + 1 >= begin + count) ||
+            (stream_eof && frame >= begin + count)) {
             const bool sequential_edge = !stream_eof && count >= 2 && frame == begin + count - 1;
             const std::size_t write_offset = sequential_edge ? 2 : 0;
             if (sequential_edge) {
@@ -455,6 +455,9 @@ struct GameAudio::Stream {
                     return false;
                 begin = sequential_edge ? (frame - 1) : frame;
                 count = write_offset + static_cast<std::size_t>(read);
+                const auto needed = count * static_cast<std::size_t>(channels);
+                if (samples.size() < needed)
+                    samples.resize(needed);
                 for (long i = 0; i < read; ++i)
                     for (int c = 0; c < channels; ++c)
                         samples[(write_offset + static_cast<std::size_t>(i)) * static_cast<std::size_t>(channels) +
@@ -462,6 +465,8 @@ struct GameAudio::Stream {
             }
         }
 #endif
+        if (count == 0 || frame < begin || frame >= begin + count)
+            return false;
         const auto a = frame - begin, b = std::min(a + 1, count - 1);
         const auto t = static_cast<float>(input - std::floor(input));
         for (std::size_t c = 0; c < 2; ++c) {
