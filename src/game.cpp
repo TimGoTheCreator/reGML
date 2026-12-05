@@ -7327,52 +7327,30 @@ struct GameSession::Impl {
                     std::reverse(list.begin(), list.end());
                 return std::monostate{};
             }
-            if (name == "ds_list_write") {
-                const auto &list = lists.at(static_cast<int>(n(0)));
-                std::string encoded = "RGML1:" + std::to_string(list.size()) + ":";
-                for (const auto &value : list) {
-                    char tag = 's';
-                    std::string payload;
-                    if (std::holds_alternative<std::monostate>(value)) {
-                        tag = 'u';
-                    } else if (const auto *integer = std::get_if<std::int32_t>(&value)) {
-                        tag = 'i';
-                        payload = std::to_string(*integer);
-                    } else if (const auto *real = std::get_if<double>(&value)) {
-                        tag = 'd';
-                        std::ostringstream number_text;
-                        number_text.precision(std::numeric_limits<double>::max_digits10);
-                        number_text << *real;
-                        payload = number_text.str();
-                    } else if (const auto *boolean = std::get_if<bool>(&value)) {
-                        tag = 'b';
-                        payload = *boolean ? "1" : "0";
-                    } else
-                        payload = value_text(value);
-                    encoded += tag + std::to_string(payload.size()) + ":" + payload;
-                }
-                return encoded;
-            }
-            if (name == "ds_list_read") {
-                auto &list = lists.at(static_cast<int>(n(0)));
-                list.clear();
-                const auto serialized = text(1);
-                if (!serialized.starts_with("RGML1:"))
-                    return std::monostate{};
-                std::size_t cursor = 6;
-                const auto count_end = serialized.find(':', cursor);
-                if (count_end == std::string::npos)
-                    return std::monostate{};
-                std::size_t count = 0;
-                try {
-                    count = std::stoull(serialized.substr(cursor, count_end - cursor));
-                } catch (...) {
-                    return std::monostate{};
-                }
-                if (count > 1'000'000)
-                    throw Error(ErrorKind::vm, "ds_list_read entry limit exceeded");
-                cursor = count_end + 1;
-                list.reserve(count);
+            auto encode_ds_value = [&](std::string &encoded, const Value &value) {
+                char tag = 's';
+                std::string payload;
+                if (std::holds_alternative<std::monostate>(value)) {
+                    tag = 'u';
+                } else if (const auto *integer = std::get_if<std::int32_t>(&value)) {
+                    tag = 'i';
+                    payload = std::to_string(*integer);
+                } else if (const auto *real = std::get_if<double>(&value)) {
+                    tag = 'd';
+                    std::ostringstream number_text;
+                    number_text.precision(std::numeric_limits<double>::max_digits10);
+                    number_text << *real;
+                    payload = number_text.str();
+                } else if (const auto *boolean = std::get_if<bool>(&value)) {
+                    tag = 'b';
+                    payload = *boolean ? "1" : "0";
+                } else
+                    payload = value_text(value);
+                encoded += tag + std::to_string(payload.size()) + ":" + payload;
+            };
+            auto decode_ds_values = [](const std::string &serialized, std::size_t cursor, std::size_t count,
+                                       std::vector<Value> &out) {
+                out.reserve(count);
                 for (std::size_t i = 0; i < count && cursor < serialized.size(); ++i) {
                     const char tag = serialized[cursor++];
                     const auto length_end = serialized.find(':', cursor);
@@ -7404,8 +7382,35 @@ struct GameSession::Impl {
                     } catch (...) {
                         value = std::monostate{};
                     }
-                    list.push_back(std::move(value));
+                    out.push_back(std::move(value));
                 }
+            };
+            if (name == "ds_list_write") {
+                const auto &list = lists.at(static_cast<int>(n(0)));
+                std::string encoded = "RGML1:" + std::to_string(list.size()) + ":";
+                for (const auto &value : list)
+                    encode_ds_value(encoded, value);
+                return encoded;
+            }
+            if (name == "ds_list_read") {
+                auto &list = lists.at(static_cast<int>(n(0)));
+                list.clear();
+                const auto serialized = text(1);
+                if (!serialized.starts_with("RGML1:"))
+                    return std::monostate{};
+                std::size_t cursor = 6;
+                const auto count_end = serialized.find(':', cursor);
+                if (count_end == std::string::npos)
+                    return std::monostate{};
+                std::size_t count = 0;
+                try {
+                    count = std::stoull(serialized.substr(cursor, count_end - cursor));
+                } catch (...) {
+                    return std::monostate{};
+                }
+                if (count > 1'000'000)
+                    throw Error(ErrorKind::vm, "ds_list_read entry limit exceeded");
+                decode_ds_values(serialized, count_end + 1, count, list);
                 return std::monostate{};
             }
             if (name == "ds_list_empty")
@@ -7466,6 +7471,51 @@ struct GameSession::Impl {
             }
             if (name == "ds_grid_destroy") {
                 ds_grids.erase(number(args[0]));
+                return std::monostate{};
+            }
+            if (name == "ds_grid_write") {
+                const auto found = ds_grids.find(number(args[0]));
+                if (found == ds_grids.end())
+                    return std::string{};
+                const auto &grid = found->second;
+                std::string encoded =
+                    "RGMLG1:" + std::to_string(grid.width) + ":" + std::to_string(grid.height) + ":";
+                for (const auto &cell : grid.cells)
+                    encode_ds_value(encoded, cell);
+                return encoded;
+            }
+            if (name == "ds_grid_read") {
+                const auto found = ds_grids.find(number(args[0]));
+                if (found == ds_grids.end())
+                    return std::monostate{};
+                auto &grid = found->second;
+                const auto serialized = text(1);
+                if (!serialized.starts_with("RGMLG1:"))
+                    return std::monostate{};
+                std::size_t cursor = 7;
+                const auto width_end = serialized.find(':', cursor);
+                if (width_end == std::string::npos)
+                    return std::monostate{};
+                const auto height_end = serialized.find(':', width_end + 1);
+                if (height_end == std::string::npos)
+                    return std::monostate{};
+                int width = 0, height = 0;
+                try {
+                    width = std::stoi(serialized.substr(cursor, width_end - cursor));
+                    height = std::stoi(serialized.substr(width_end + 1, height_end - (width_end + 1)));
+                } catch (...) {
+                    return std::monostate{};
+                }
+                if (width <= 0 || height <= 0 || width > 32000 || height > 32000 ||
+                    static_cast<std::uint64_t>(width) * height > 1'000'000)
+                    throw Error(ErrorKind::vm, "ds_grid_read dimensions are out of range");
+                const auto total = static_cast<std::size_t>(width) * height;
+                std::vector<Value> cells;
+                decode_ds_values(serialized, height_end + 1, total, cells);
+                cells.resize(total, std::int32_t{0});
+                grid.width = width;
+                grid.height = height;
+                grid.cells = std::move(cells);
                 return std::monostate{};
             }
             if (name == "ds_grid_clear_all" || name == "ds_grid_clear" || name == "ds_grid_get" ||

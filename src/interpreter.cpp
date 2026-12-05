@@ -516,12 +516,11 @@ double value_number(const Value &value) {
 }
 bool value_truthy(const Value &value) {
     if (const auto *integer = std::get_if<std::int32_t>(&value))
-        // GameMaker's legacy noone handle is represented by -4. When an
-        // instance-returning function is used directly as a condition, noone
-        // must behave as false even though its stored integer is nonzero.
-        return *integer != 0 && *integer != -4;
+        // GameMaker treats numeric values <= 0.5 (including 0, unset alarms -1,
+        // and noone -4) as false.
+        return *integer > 0;
     if (const auto *real = std::get_if<double>(&value))
-        return *real != 0.0;
+        return *real > 0.5;
     if (const auto *boolean = std::get_if<bool>(&value))
         return *boolean;
     if (const auto *string = std::get_if<std::string>(&value))

@@ -1,9 +1,12 @@
 #include "lookup.hpp"
 #include "platform/wiiu/paths.hpp"
 #include "play.hpp"
+#include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <string>
 #include <string_view>
 #include <whb/sdcard.h>
 
@@ -30,6 +33,21 @@ int main(int argc, char **argv) {
     if (std::filesystem::exists(game_directory / "regml-gx2gl.enabled") ||
         std::filesystem::exists(game_directory / "regml-opengl.enabled"))
         options.opengl = true;
+    auto parse_speed = [](std::string_view text) -> double {
+        if (text.ends_with('x') || text.ends_with('X'))
+            text.remove_suffix(1);
+        std::string copy(text);
+        char *end = nullptr;
+        const double value = std::strtod(copy.c_str(), &end);
+        if (end != copy.c_str() + copy.size() || value < 0.01 || value > 1000.0)
+            return 1.0;
+        return value;
+    };
+    if (std::ifstream speed_file(game_directory / "regml-speed.txt"); speed_file) {
+        std::string speed_text;
+        if (speed_file >> speed_text)
+            options.speed_multiplier = parse_speed(speed_text);
+    }
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--gl" || arg == "--opengl" || arg == "--gx2gl")
@@ -42,6 +60,8 @@ int main(int argc, char **argv) {
             options.profile_log = game_directory / "regml-profile.csv";
         else if (arg == "--debug-overlay")
             options.debug_overlay = true;
+        else if (arg == "--speed" && i + 1 < argc)
+            options.speed_multiplier = parse_speed(argv[++i]);
     }
     try {
         const auto report = regml::play_game(package, options);
