@@ -5,15 +5,10 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
-#ifndef REGML_PS2
-#define REGML_PS2 0
-#endif
 #ifndef REGML_WIIU
 #define REGML_WIIU 0
 #endif
-#if !REGML_PS2
 #include <mutex>
-#endif
 #include <vector>
 
 #ifndef REGML_WITH_FFMPEG
@@ -247,9 +242,7 @@ struct VideoPlayer::Impl {
     Clock::time_point playback_start{};
     Clock::time_point paused_at{};
     Clock::duration paused_total{};
-#if !REGML_PS2
     mutable std::mutex audio_mutex;
-#endif
     std::vector<float> audio_samples;
     double audio_frame = 0;
     double audio_volume = 1.0;
@@ -472,9 +465,7 @@ bool VideoPlayer::open(const std::filesystem::path &path) {
     state.open = true;
     try {
         auto decoded_audio = decode_audio_track(path);
-#if !REGML_PS2
         std::lock_guard lock(state.audio_mutex);
-#endif
         state.audio_samples = std::move(decoded_audio);
         state.audio_frame = 0;
         state.audio_paused = false;
@@ -509,26 +500,20 @@ void VideoPlayer::close() noexcept {
     impl_->frame_position = 0;
     impl_->rgba.clear();
     impl_->paused_total = Clock::duration{};
-#if !REGML_PS2
     {
         std::lock_guard lock(impl_->audio_mutex);
-#endif
         impl_->audio_samples.clear();
         impl_->audio_frame = 0;
         impl_->audio_paused = false;
         impl_->audio_looping = false;
-#if !REGML_PS2
     }
-#endif
 }
 
 void VideoPlayer::pause() noexcept {
     if (impl_->open && !impl_->paused && !impl_->finished) {
         impl_->paused = true;
         impl_->paused_at = Clock::now();
-#if !REGML_PS2
         std::lock_guard lock(impl_->audio_mutex);
-#endif
         impl_->audio_paused = true;
     }
 }
@@ -537,42 +522,32 @@ void VideoPlayer::resume() noexcept {
     if (impl_->open && impl_->paused) {
         impl_->paused_total += Clock::now() - impl_->paused_at;
         impl_->paused = false;
-#if !REGML_PS2
         std::lock_guard lock(impl_->audio_mutex);
-#endif
         impl_->audio_paused = false;
     }
 }
 
 void VideoPlayer::enable_loop(bool enabled) noexcept {
     impl_->looping = enabled;
-#if !REGML_PS2
     std::lock_guard lock(impl_->audio_mutex);
-#endif
     impl_->audio_looping = enabled;
 }
 
 void VideoPlayer::set_volume(double volume) noexcept {
     const auto clamped = std::isfinite(volume) ? std::clamp(volume, 0.0, 1.0) : 0.0;
-#if !REGML_PS2
     std::lock_guard lock(impl_->audio_mutex);
-#endif
     impl_->audio_volume = clamped;
 }
 
 double VideoPlayer::volume() const noexcept {
-#if !REGML_PS2
     std::lock_guard lock(impl_->audio_mutex);
-#endif
     return impl_->audio_volume;
 }
 
 void VideoPlayer::mix_audio(std::span<float> output, double playback_rate) noexcept {
     if (output.size() % 2 != 0 || !std::isfinite(playback_rate) || playback_rate <= 0)
         return;
-#if !REGML_PS2
     std::lock_guard lock(impl_->audio_mutex);
-#endif
     const auto frame_count = impl_->audio_samples.size() / 2;
     if (frame_count == 0 || impl_->audio_paused || impl_->audio_volume <= 0)
         return;

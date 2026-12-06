@@ -1,25 +1,14 @@
 cmake_minimum_required(VERSION 3.22)
 project(regml LANGUAGES C CXX)
 
-if(PS2)
-    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
-endif()
-
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-if(PS2)
-    set(REGML_240P_DEFAULT ON)
-else()
-    set(REGML_240P_DEFAULT OFF)
-endif()
-option(REGML_240P "Render the main screen at half resolution (320x240 for 640x480 games)" ${REGML_240P_DEFAULT})
-unset(REGML_240P_DEFAULT)
+option(REGML_240P "Render the main screen at half resolution (320x240 for 640x480 games)" OFF)
 if(REGML_WIIU)
     set(REGML_240P OFF CACHE BOOL "Render the main screen at half resolution (320x240 for 640x480 games)" FORCE)
 endif()
-option(REGML_PS2_NTSC "Force NTSC video mode on PS2 instead of using the console signal" OFF)
 
 option(REGML_SDL2 "Enable SDL2 windowed frontend" ON)
 option(REGML_WEB "Build the Emscripten web runner" OFF)
@@ -28,8 +17,7 @@ option(REGML_MINIAUDIO "Use the experimental miniaudio output backend on desktop
 option(REGML_OPENAL "Use OpenAL for desktop audio output" OFF)
 option(REGML_WIIU "Build a Wii U homebrew RPX with devkitPro wut" OFF)
 option(REGML_WII "Build a Nintendo Wii homebrew DOL with devkitPro libogc" OFF)
-option(REGML_PS4 "Build a PlayStation 4 homebrew ELF and eboot.bin with OpenOrbis" OFF)
-if(PS2 OR REGML_WII)
+if(REGML_WII)
     set(REGML_LOW_MEMORY_DEFAULT ON)
 else()
     set(REGML_LOW_MEMORY_DEFAULT OFF)
@@ -43,13 +31,13 @@ option(REGML_GLMODERN "Build modern OpenGL 3.3 renderer" ON)
 set(REGML_UNDERTALE_DATA "" CACHE FILEPATH "Optional Undertale data.win path for audio integration testing")
 
 set(REGML_CONSOLE_TARGETS 0)
-foreach(_target REGML_WIIU REGML_WII REGML_PS4 PS2)
+foreach(_target REGML_WIIU REGML_WII)
     if(${_target})
         math(EXPR REGML_CONSOLE_TARGETS "${REGML_CONSOLE_TARGETS} + 1")
     endif()
 endforeach()
 if(REGML_CONSOLE_TARGETS GREATER 1)
-    message(FATAL_ERROR "Choose only one console target (REGML_WIIU, REGML_WII, REGML_PS4, or PS2)")
+    message(FATAL_ERROR "Choose only one console target (REGML_WIIU or REGML_WII)")
 endif()
 
 if(ANDROID)
@@ -59,26 +47,20 @@ endif()
 if(EMSCRIPTEN)
     set(REGML_WEB ON CACHE BOOL "Build the Emscripten web runner" FORCE)
 endif()
-if(REGML_PS4 AND REGML_ANDROID)
-    message(FATAL_ERROR "REGML_PS4 and REGML_ANDROID are separate targets")
-endif()
-if(REGML_PS4 AND NOT CMAKE_CROSSCOMPILING)
-    message(FATAL_ERROR "Configure REGML_PS4 with cmake/toolchains/ps4-openorbis.cmake")
-endif()
 if(REGML_WEB AND NOT EMSCRIPTEN)
     message(FATAL_ERROR "REGML_WEB requires the Emscripten toolchain (emcmake)")
 endif()
-if(REGML_WEB AND (REGML_ANDROID OR REGML_WIIU OR REGML_WII OR REGML_PS4 OR PS2))
+if(REGML_WEB AND (REGML_ANDROID OR REGML_WIIU OR REGML_WII))
     message(FATAL_ERROR "REGML_WEB cannot be combined with another platform target")
 endif()
 
-if(REGML_MINIAUDIO AND (REGML_WIIU OR REGML_WII OR REGML_PS4))
+if(REGML_MINIAUDIO AND (REGML_WIIU OR REGML_WII))
     message(FATAL_ERROR "REGML_MINIAUDIO is experimental and currently desktop-only")
 endif()
 if(REGML_MINIAUDIO AND NOT REGML_SDL2 AND NOT REGML_ANDROID)
     message(FATAL_ERROR "REGML_MINIAUDIO currently requires the SDL2 frontend")
 endif()
-if(REGML_OPENAL AND (REGML_WIIU OR REGML_WII OR REGML_PS4))
+if(REGML_OPENAL AND (REGML_WIIU OR REGML_WII))
     message(FATAL_ERROR "REGML_OPENAL is currently desktop-only")
 endif()
 if(REGML_OPENAL AND NOT REGML_SDL2)
@@ -88,14 +70,10 @@ if(REGML_OPENAL AND REGML_MINIAUDIO)
     message(FATAL_ERROR "Choose only one optional audio output backend")
 endif()
 
-if(PS2)
-    set(REGML_SDL2 OFF CACHE BOOL "Enable SDL2 windowed frontend" FORCE)
-elseif(REGML_WII)
+if(REGML_WII)
     set(REGML_SDL2 OFF CACHE BOOL "Enable SDL2 windowed frontend" FORCE)
 elseif(REGML_WIIU)
     set(REGML_SDL2 ON CACHE BOOL "Enable SDL2 windowed frontend" FORCE)
-elseif(REGML_PS4 AND NOT REGML_SDL2)
-    message(FATAL_ERROR "REGML_PS4 requires the SDL2 frontend")
 endif()
 
 if(REGML_ANDROID)
@@ -129,50 +107,6 @@ if(REGML_ANDROID)
     set(OGG_VERSION_STRING 1.3.5)
     FetchContent_MakeAvailable(regml_vorbis)
     target_include_directories(vorbis PUBLIC "${regml_ogg_BINARY_DIR}/include")
-elseif(REGML_PS4)
-    set(REGML_PS4_SDL2_ROOT "$ENV{OO_PS4_TOOLCHAIN}" CACHE PATH "OpenOrbis SDL-PS4 install prefix")
-    set(REGML_PS4_DEPS_ROOT "$ENV{REGML_PS4_DEPS_ROOT}" CACHE PATH
-        "Install prefix for PS4 builds of libpng, zlib, Vorbis, Ogg, and optional BZip2")
-    if(REGML_PS4_SDL2_ROOT)
-        list(APPEND CMAKE_FIND_ROOT_PATH "${REGML_PS4_SDL2_ROOT}")
-    endif()
-    if(REGML_PS4_DEPS_ROOT)
-        list(APPEND CMAKE_FIND_ROOT_PATH "${REGML_PS4_DEPS_ROOT}")
-    endif()
-
-    find_path(REGML_PS4_SDL2_INCLUDE_DIR NAMES SDL2/SDL.h
-        HINTS "${REGML_PS4_SDL2_ROOT}/include" REQUIRED)
-    find_library(REGML_PS4_SDL2_LIBRARY NAMES SDL2
-        HINTS "${REGML_PS4_SDL2_ROOT}/lib" REQUIRED)
-    add_library(regml_ps4_sdl2 UNKNOWN IMPORTED)
-    set_target_properties(regml_ps4_sdl2 PROPERTIES
-        IMPORTED_LOCATION "${REGML_PS4_SDL2_LIBRARY}"
-        INTERFACE_INCLUDE_DIRECTORIES "${REGML_PS4_SDL2_INCLUDE_DIR}")
-
-    find_path(REGML_PS4_PNG_INCLUDE_DIR NAMES png.h
-        HINTS "${REGML_PS4_DEPS_ROOT}/include" REQUIRED)
-    find_path(REGML_PS4_VORBIS_INCLUDE_DIR NAMES vorbis/vorbisfile.h
-        HINTS "${REGML_PS4_DEPS_ROOT}/include" REQUIRED)
-    foreach(_library IN ITEMS PNG ZLIB VORBISFILE VORBIS OGG)
-        if(_library STREQUAL "PNG")
-            set(_names png png16)
-        elseif(_library STREQUAL "ZLIB")
-            set(_names z zlib)
-        elseif(_library STREQUAL "VORBISFILE")
-            set(_names vorbisfile)
-        elseif(_library STREQUAL "VORBIS")
-            set(_names vorbis)
-        else()
-            set(_names ogg)
-        endif()
-        find_library(REGML_PS4_${_library}_LIBRARY NAMES ${_names}
-            HINTS "${REGML_PS4_DEPS_ROOT}/lib" REQUIRED)
-        add_library(regml_ps4_${_library} UNKNOWN IMPORTED)
-        set_target_properties(regml_ps4_${_library} PROPERTIES
-            IMPORTED_LOCATION "${REGML_PS4_${_library}_LIBRARY}"
-            INTERFACE_INCLUDE_DIRECTORIES
-                "${REGML_PS4_PNG_INCLUDE_DIR};${REGML_PS4_VORBIS_INCLUDE_DIR}")
-    endforeach()
 elseif(REGML_WIIU OR REGML_WII)
     # Console portlibs are static, so include their private link dependencies too.
     set(PKG_CONFIG_ARGN --static)
@@ -183,17 +117,6 @@ elseif(REGML_WIIU OR REGML_WII)
     if(REGML_WIIU)
         pkg_check_modules(REGML_SDL2 REQUIRED IMPORTED_TARGET sdl2)
     endif()
-elseif(PS2)
-    find_package(PNG REQUIRED)
-    find_package(ZLIB REQUIRED)
-    find_library(REGML_PS2_VORBISFILE NAMES vorbisfile REQUIRED)
-    find_library(REGML_PS2_VORBIS NAMES vorbis REQUIRED)
-    find_library(REGML_PS2_OGG NAMES ogg REQUIRED)
-    find_library(REGML_PS2_AUDSRV NAMES audsrv HINTS "$ENV{PS2SDK}/ee/lib" REQUIRED)
-    find_path(REGML_PS2_GSKIT_INCLUDE NAMES gsKit.h HINTS "$ENV{GSKIT}/include" REQUIRED)
-    find_library(REGML_PS2_GSKIT NAMES gskit HINTS "$ENV{GSKIT}/lib" REQUIRED)
-    find_library(REGML_PS2_DMAKIT NAMES dmakit HINTS "$ENV{GSKIT}/lib" REQUIRED)
-    find_library(REGML_PS2_PAD NAMES pad HINTS "$ENV{PS2SDK}/ee/lib" REQUIRED)
 elseif(REGML_WEB)
     # Emscripten provides SDL2, zlib, libpng, and Vorbis as ports.
 else()
@@ -221,14 +144,14 @@ else()
     )
 endif()
 
-if(REGML_SDL2 AND NOT REGML_WIIU AND NOT REGML_WII AND NOT REGML_PS4 AND NOT REGML_ANDROID AND NOT PS2 AND NOT REGML_WEB)
+if(REGML_SDL2 AND NOT REGML_WIIU AND NOT REGML_WII AND NOT REGML_ANDROID AND NOT REGML_WEB)
     find_package(SDL2 REQUIRED)
 endif()
 
 # Video decoding is optional. Desktop builds use FFmpeg when available.
 # Wii U builds can use the devkitPPC FFmpeg port through pkg-config.
 set(REGML_FFMPEG_AVAILABLE OFF)
-if(NOT REGML_ANDROID AND NOT REGML_WEB AND NOT REGML_WII AND NOT REGML_PS4 AND NOT PS2)
+if(NOT REGML_ANDROID AND NOT REGML_WEB AND NOT REGML_WII)
     find_package(PkgConfig QUIET)
     if(PkgConfig_FOUND)
         pkg_check_modules(REGML_FFMPEG QUIET IMPORTED_TARGET
@@ -244,16 +167,12 @@ file(GLOB REGML_ENGINE_SOURCES
     "src/*.cpp"
     "src/platform/sdl/*.cpp"
     "src/platform/wii/*.cpp"
-    "src/platform/ps2/*.cpp"
     "src/rendersoftware/*.cpp"
     "src/video/*.cpp"
     "src/glmodern/*.cpp"
 )
 file(GLOB REGML_AUDIO_SOURCES CONFIGURE_DEPENDS "src/audio/sdl/*.cpp")
 list(APPEND REGML_ENGINE_SOURCES ${REGML_AUDIO_SOURCES})
-if(PS2)
-    list(APPEND REGML_ENGINE_SOURCES "src/audio/ps2/output.cpp")
-endif()
 if(REGML_ANDROID)
     list(FILTER REGML_ENGINE_SOURCES EXCLUDE REGEX "/platform/sdl/sdl\\.cpp$")
     list(APPEND REGML_ENGINE_SOURCES
@@ -295,35 +214,7 @@ if(REGML_ANDROID)
 else()
     set(REGML_TARGET regml_engine)
 endif()
-if(PS2)
-    if(DEFINED ENV{PS2SDK})
-        set(PS2_BZIP2_DIR "$ENV{PS2SDK}/ports")
-    elseif(DEFINED ENV{PS2DEV})
-        set(PS2_BZIP2_DIR "$ENV{PS2DEV}/ps2sdk/ports")
-    endif()
-    if(PS2_BZIP2_DIR AND EXISTS "${PS2_BZIP2_DIR}/include/bzlib.h" AND
-       EXISTS "${PS2_BZIP2_DIR}/lib/libbz2_static.a")
-        target_include_directories(${REGML_TARGET} SYSTEM PRIVATE "${PS2_BZIP2_DIR}/include")
-        target_compile_definitions(${REGML_TARGET} PRIVATE REGML_HAS_BZIP2=1)
-        target_link_libraries(${REGML_TARGET} PUBLIC "${PS2_BZIP2_DIR}/lib/libbz2_static.a")
-    else()
-        message(WARNING "PS2SDK BZip2 port not found; BZ2-QOI textures are unavailable")
-        target_compile_definitions(${REGML_TARGET} PRIVATE REGML_HAS_BZIP2=0)
-    endif()
-elseif(REGML_PS4)
-    find_path(REGML_PS4_BZIP2_INCLUDE_DIR NAMES bzlib.h
-        HINTS "${REGML_PS4_DEPS_ROOT}/include")
-    find_library(REGML_PS4_BZIP2_LIBRARY NAMES bz2
-        HINTS "${REGML_PS4_DEPS_ROOT}/lib")
-    if(REGML_PS4_BZIP2_INCLUDE_DIR AND REGML_PS4_BZIP2_LIBRARY)
-        target_include_directories(${REGML_TARGET} SYSTEM PRIVATE "${REGML_PS4_BZIP2_INCLUDE_DIR}")
-        target_compile_definitions(${REGML_TARGET} PRIVATE REGML_HAS_BZIP2=1)
-        target_link_libraries(${REGML_TARGET} PUBLIC "${REGML_PS4_BZIP2_LIBRARY}")
-    else()
-        message(WARNING "PS4 BZip2 port not found; BZ2-QOI textures are unavailable")
-        target_compile_definitions(${REGML_TARGET} PRIVATE REGML_HAS_BZIP2=0)
-    endif()
-elseif(REGML_WIIU OR REGML_WII)
+if(REGML_WIIU OR REGML_WII)
     find_path(REGML_PPC_BZIP2_INCLUDE_DIR NAMES bzlib.h
         HINTS "$ENV{DEVKITPRO}/portlibs/ppc/include" "$ENV{DEVKITPRO}/portlibs/wiiu/include"
               "$ENV{DEVKITPRO}/portlibs/wii/include")
@@ -353,7 +244,6 @@ else()
 endif()
 target_compile_definitions(${REGML_TARGET} PUBLIC
     REGML_240P=$<BOOL:${REGML_240P}>
-    REGML_PS2_NTSC=$<BOOL:${REGML_PS2_NTSC}>
     REGML_LOW_MEMORY=$<BOOL:${REGML_LOW_MEMORY}>
     REGML_WITH_FFMPEG=$<BOOL:${REGML_FFMPEG_AVAILABLE}>
 )
@@ -404,33 +294,6 @@ elseif(REGML_WIIU OR REGML_WII)
     if(REGML_WIIU)
         target_link_libraries(${REGML_TARGET} PUBLIC PkgConfig::REGML_SDL2)
     endif()
-elseif(REGML_PS4)
-    target_link_libraries(${REGML_TARGET} PUBLIC
-        regml_ps4_sdl2
-        regml_ps4_PNG
-        regml_ps4_ZLIB
-        regml_ps4_VORBISFILE
-        regml_ps4_VORBIS
-        regml_ps4_OGG
-    )
-elseif(PS2)
-    target_include_directories(${REGML_TARGET} SYSTEM PUBLIC "${REGML_PS2_GSKIT_INCLUDE}")
-    target_link_libraries(${REGML_TARGET} PUBLIC
-        PNG::PNG
-        ZLIB::ZLIB
-        ${REGML_PS2_VORBISFILE}
-        ${REGML_PS2_VORBIS}
-        ${REGML_PS2_OGG}
-        ${REGML_PS2_AUDSRV}
-        ${REGML_PS2_GSKIT}
-        ${REGML_PS2_DMAKIT}
-        ${REGML_PS2_PAD}
-        kernel
-        patches
-        fileXio
-        c
-        m
-    )
 else()
     target_link_libraries(regml_engine PUBLIC
         PNG::PNG
@@ -444,16 +307,12 @@ if(REGML_FFMPEG_AVAILABLE)
     target_link_libraries(${REGML_TARGET} PUBLIC PkgConfig::REGML_FFMPEG)
 endif()
 
-if(PS2)
-    target_compile_definitions(${REGML_TARGET} PUBLIC REGML_PS2=1 REGML_WITH_SDL2=0 REGML_WII=0 REGML_WIIU=0)
-elseif(REGML_ANDROID)
+if(REGML_ANDROID)
     target_compile_definitions(${REGML_TARGET} PUBLIC REGML_WITH_SDL2=0)
 elseif(REGML_WII)
     target_compile_definitions(${REGML_TARGET} PUBLIC REGML_WITH_SDL2=0)
 elseif(REGML_WEB)
     target_compile_definitions(${REGML_TARGET} PUBLIC REGML_WITH_SDL2=1 REGML_WEB=1)
-elseif(REGML_PS4)
-    target_compile_definitions(${REGML_TARGET} PUBLIC REGML_WITH_SDL2=1 REGML_PS4=1 SDL_MAIN_HANDLED)
 elseif(REGML_SDL2)
     target_compile_definitions(${REGML_TARGET} PUBLIC REGML_WITH_SDL2=1)
     if(REGML_WIIU)
@@ -471,14 +330,10 @@ endif()
 
 if(REGML_ANDROID)
     # The Android Activity loads the shared library through JNI.
-elseif(REGML_PS4)
-    add_executable(regml src/platform/ps4/main.cpp)
 elseif(REGML_WIIU)
     add_executable(regml src/platform/wiiu/main.cpp)
 elseif(REGML_WII)
     add_executable(regml src/platform/wii/main.cpp)
-elseif(PS2)
-    add_executable(regml src/platform/ps2/main.cpp)
 else()
     add_executable(regml src/main.cpp)
 endif()
@@ -497,43 +352,6 @@ if(REGML_WEB)
         -sFORCE_FILESYSTEM=1
         "-sEXPORTED_RUNTIME_METHODS=['callMain','FS']"
     )
-endif()
-if(PS2)
-    find_program(REGML_PS2_BIN2C bin2c HINTS "$ENV{PS2SDK}/bin" REQUIRED)
-    set(REGML_PS2_IRX_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/ps2")
-    file(MAKE_DIRECTORY "${REGML_PS2_IRX_DIR}")
-    foreach(_module IN ITEMS iomanX fileXio usbd usbmass_bd audsrv)
-        add_custom_command(
-            OUTPUT "${REGML_PS2_IRX_DIR}/${_module}.c"
-            COMMAND "${REGML_PS2_BIN2C}" "$ENV{PS2SDK}/iop/irx/${_module}.irx"
-                    "${REGML_PS2_IRX_DIR}/${_module}.c" "${_module}_irx"
-            DEPENDS "$ENV{PS2SDK}/iop/irx/${_module}.irx"
-            COMMENT "Embedding PS2 ${_module} driver"
-            VERBATIM
-        )
-        target_sources(regml PRIVATE "${REGML_PS2_IRX_DIR}/${_module}.c")
-    endforeach()
-    target_include_directories(regml PRIVATE "${REGML_PS2_IRX_DIR}")
-endif()
-if(REGML_PS4)
-    set_target_properties(regml PROPERTIES SUFFIX ".elf")
-    find_program(REGML_PS4_CREATE_FSELF NAMES create-fself create-fself.exe
-        HINTS "$ENV{OO_PS4_TOOLCHAIN}/bin/windows" "$ENV{OO_PS4_TOOLCHAIN}/bin/linux"
-              "$ENV{OO_PS4_TOOLCHAIN}/bin/macos" REQUIRED)
-    set(REGML_PS4_EBOOT "${CMAKE_CURRENT_BINARY_DIR}/eboot.bin")
-    set(REGML_PS4_OELF "${CMAKE_CURRENT_BINARY_DIR}/regml.oelf")
-    add_custom_command(
-        OUTPUT "${REGML_PS4_EBOOT}" "${REGML_PS4_OELF}"
-        COMMAND "${REGML_PS4_CREATE_FSELF}"
-                "-in=$<TARGET_FILE:regml>"
-                "-out=${REGML_PS4_OELF}"
-                --eboot eboot.bin
-                --paid 0x3800000000000011
-        DEPENDS regml
-        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
-        COMMENT "Converting the OpenOrbis ELF into eboot.bin"
-        VERBATIM)
-    add_custom_target(regml_eboot ALL DEPENDS "${REGML_PS4_EBOOT}" "${REGML_PS4_OELF}")
 endif()
 if(REGML_WIIU)
     target_compile_options(regml_engine PRIVATE $<$<CONFIG:Release>:-O3> $<$<CONFIG:Release>:-flto>)
@@ -561,13 +379,8 @@ if(REGML_WII)
     endif()
 endif()
 
-if(PS2)
-    target_compile_definitions(regml PRIVATE REGML_PS2=1)
-    set_target_properties(regml PROPERTIES SUFFIX ".elf")
-endif()
-
 include(CTest)
-if(BUILD_TESTING AND NOT REGML_WIIU AND NOT REGML_WII AND NOT REGML_PS4 AND NOT REGML_ANDROID AND NOT PS2 AND NOT REGML_WEB)
+if(BUILD_TESTING AND NOT REGML_WIIU AND NOT REGML_WII AND NOT REGML_ANDROID AND NOT REGML_WEB)
     add_executable(regml_tests tests/core_tests.cpp)
     target_link_libraries(regml_tests PRIVATE regml_engine)
     add_executable(regml_gl_tests tests/gl_modern_tests.cpp)

@@ -1,7 +1,6 @@
 #include "assets.hpp"
 #include "../gmrt_project.hpp"
 #include "bit_cast.hpp"
-#include "platform/ps2/gpu.hpp"
 #include "platform/wii/gpu.hpp"
 #if REGML_GLMODERN
 #include "glmodern/gl_gpu.hpp"
@@ -1431,16 +1430,9 @@ void GameAssets::prefetch(int id, double frame) {
     const auto &page = region_pixels(region, source_x, source_y);
     if (page.pixels.empty())
         return;
-#if REGML_PS2
-    (void)ps2_gpu_prefetch_image(page.pixels, page.width, source_x, source_y, region.w, region.h,
-                                 image_cache_key(region));
-    if (&page == &scratch_page_)
-        release_scratch_page();
-#else
     (void)page;
     (void)source_x;
     (void)source_y;
-#endif
 }
 void GameAssets::gpu_preload_sprite(int id, double frame) {
 #if REGML_WII || REGML_GLMODERN || REGML_GX2
@@ -1985,7 +1977,7 @@ void GameAssets::blit(Canvas &canvas,
         return;
     int source_x = 0, source_y = 0;
     const unsigned tint = ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff);
-#if REGML_WII || REGML_PS2 || REGML_GLMODERN || REGML_GX2
+#if REGML_WII || REGML_GLMODERN || REGML_GX2
     if (canvas.gpu_target()) {
 #if REGML_WII || REGML_GLMODERN || REGML_GX2
         const double w = r.tw * sx, h = r.th * sy;
@@ -2033,14 +2025,6 @@ void GameAssets::blit(Canvas &canvas,
             if (&page == &scratch_region_)
                 release_scratch_region();
         }
-#elif REGML_PS2
-        if (ps2_gpu_cached_image(r.w, r.h, x, y, r.tw * sx, r.th * sy, angle, tint, alpha, key))
-            return;
-        const auto &page = region_pixels(r, source_x, source_y);
-        ps2_gpu_image(page.pixels, page.width, source_x, source_y, r.w, r.h, x, y, r.tw * sx, r.th * sy,
-                      angle, tint, alpha, key);
-        if (&page == &scratch_page_)
-            release_scratch_page();
 #elif REGML_GLMODERN
         if (glmodern::gl_gpu_cached_image(r.w, r.h, x, y, r.tw * sx, r.th * sy, angle, tint, alpha, key))
             return;
@@ -2899,114 +2883,10 @@ void GameAssets::draw_text(Canvas &canvas,
     const auto &atlas = *f.atlas;
     const double start = halign != 0 ? -text_width(font, text) * halign / 2.0 : 0.0;
     double lx = start, ly = -text_height(font) * valign / 2.0;
-#if REGML_PS2 && REGML_LOW_MEMORY
-    if (canvas.gpu_target() && !f.page_per_glyph && angle == 0 && sx > 0 && sy > 0 && view_sx_ > 0 &&
-        view_sy_ > 0 && alpha > 0 && !text.empty() && atlas.page >= 0 &&
-        static_cast<std::size_t>(atlas.page) < pages_.size()) {
-        auto &page = pages_[static_cast<std::size_t>(atlas.page)];
-        if (page.format == TextureFormat::png && page.external_file.empty()) {
-            if (page.width <= 0 || page.height <= 0) {
-                std::array<std::uint8_t, 24> header{};
-                package_.read_into(page.png, header);
-                if (header[0] != 0x89 || header[1] != 'P' || header[2] != 'N' || header[3] != 'G' ||
-                    header[12] != 'I' || header[13] != 'H' || header[14] != 'D' || header[15] != 'R')
-                    throw Error(ErrorKind::malformed, "texture PNG has no IHDR", page.png);
-                page.width = static_cast<int>((static_cast<std::uint32_t>(header[16]) << 24) |
-                                              (static_cast<std::uint32_t>(header[17]) << 16) |
-                                              (static_cast<std::uint32_t>(header[18]) << 8) | header[19]);
-                page.height = static_cast<int>((static_cast<std::uint32_t>(header[20]) << 24) |
-                                               (static_cast<std::uint32_t>(header[21]) << 16) |
-                                               (static_cast<std::uint32_t>(header[22]) << 8) | header[23]);
-            }
 
-            constexpr std::size_t glyphs_per_batch = 64;
-            struct PendingGlyph {
-                Ps2FontGlyph gpu;
-                Region region;
-                double x, y;
-            };
-            std::array<PendingGlyph, glyphs_per_batch> pending{};
-            std::array<Ps2FontGlyph, glyphs_per_batch> gpu_glyphs{};
-            std::size_t count = 0;
-            int batch_tile_x = -1, batch_tile_y = -1;
-            const double render_scale = canvas.render_scale();
-            const auto page_key = (static_cast<std::uint64_t>(cache_generation_) << 32) |
-                                  (static_cast<std::uint32_t>(atlas.page) + 1U);
-            const unsigned tint = ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff);
 
-            auto flush = [&] {
-                if (count == 0)
-                    return;
-                for (std::size_t i = 0; i < count; ++i)
-                    gpu_glyphs[i] = pending[i].gpu;
-                auto group = std::span<const Ps2FontGlyph>(gpu_glyphs.data(), count);
-                bool drawn = ps2_gpu_font_glyphs({}, 0, 0, 0, batch_tile_x, batch_tile_y, page_key, group,
-                                                 tint, alpha);
-                if (!drawn && batch_tile_x >= 0 && batch_tile_y >= 0 && batch_tile_x < page.width &&
-                    batch_tile_y < page.height) {
-                    const int tile_width = std::min(128, page.width - batch_tile_x);
-                    const int tile_height = std::min(128, page.height - batch_tile_y);
-                    auto pixels = read_png_region(package_, page.png, batch_tile_x, batch_tile_y, tile_width,
-                                                  tile_height);
-                    drawn = ps2_gpu_font_glyphs(pixels, tile_width, 0, 0, batch_tile_x, batch_tile_y,
-                                                page_key, group, tint, alpha);
-                }
-                if (!drawn)
-                    for (std::size_t i = 0; i < count; ++i)
-                        blit(canvas, pending[i].region, pending[i].x, pending[i].y, sx, sy, 0, color, alpha);
-                count = 0;
-                batch_tile_x = batch_tile_y = -1;
-            };
 
-            for (char raw : text) {
-                const auto ch = static_cast<unsigned char>(raw);
-                if (ch == '\n' || ch == '#') {
-                    flush();
-                    lx = start;
-                    ly += text_height(font) + 2;
-                    continue;
-                }
-                if (!f.has_glyph[ch])
-                    continue;
-                const auto &g = f.glyphs[ch];
-                if (g.w > 0 && g.h > 0) {
-                    Region region{atlas.x + g.x, atlas.y + g.y, g.w, g.h, 0, 0, g.w, g.h, atlas.page};
-                    region.alpha_mode = g.alpha_mode;
-                    const int tile_x = region.x / 128 * 128;
-                    const int tile_y = region.y / 128 * 128;
-                    if (region.x >= 0 && region.y >= 0 && region.x + region.w <= page.width &&
-                        region.y + region.h <= page.height && region.w <= 128 && region.h <= 128 &&
-                        region.x + region.w <= tile_x + 128 && region.y + region.h <= tile_y + 128) {
-                        if (count &&
-                            (batch_tile_x != tile_x || batch_tile_y != tile_y || count == glyphs_per_batch))
-                            flush();
-                        batch_tile_x = tile_x;
-                        batch_tile_y = tile_y;
-                        const double ox = (lx + g.offset) * sx;
-                        const double oy = ly * sy;
-                        const double draw_x = ((x + ox - view_x_) * view_sx_ + port_x_) * render_scale;
-                        const double draw_y = ((y + oy - view_y_) * view_sy_ + port_y_) * render_scale;
-                        pending[count++] = {{region.x, region.y, region.w, region.h,
-                                             static_cast<float>(draw_x), static_cast<float>(draw_y),
-                                             static_cast<float>(g.w * sx * view_sx_ * render_scale),
-                                             static_cast<float>(g.h * sy * view_sy_ * render_scale)},
-                                            region,
-                                            x + ox,
-                                            y + oy};
-                    } else {
-                        flush();
-                        const double ox = (lx + g.offset) * sx;
-                        const double oy = ly * sy;
-                        blit(canvas, region, x + ox, y + oy, sx, sy, 0, color, alpha);
-                    }
-                }
-                lx += g.shift;
-            }
-            flush();
-            return;
-        }
-    }
-#endif
+
 #if REGML_WII || REGML_GX2
     if (canvas.gpu_target() && !f.page_per_glyph && angle == 0 && sx > 0 && sy > 0 && view_sx_ > 0 &&
         view_sy_ > 0 && alpha > 0 && !text.empty() && atlas.page >= 0 &&

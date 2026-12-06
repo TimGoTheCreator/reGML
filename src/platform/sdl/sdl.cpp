@@ -6,20 +6,9 @@
 #elif REGML_OPENAL
 #include "audio/openal/output.hpp"
 #endif
-#if REGML_PS2
-#include "audio/ps2/output.hpp"
-#endif
 #if REGML_WII
 #include "platform/wii/host.hpp"
 #include "platform/wii/renderer.hpp"
-#endif
-#if REGML_PS2
-#include "platform/ps2/frontend.hpp"
-#include "platform/ps2/gpu.hpp"
-#endif
-#if REGML_PS4
-#include <orbis/Pad.h>
-#include <orbis/UserService.h>
 #endif
 #if REGML_GLMODERN
 #include "glmodern/gl_gpu.hpp"
@@ -432,16 +421,6 @@ class VideoWindow {
                 throw Error(ErrorKind::io, std::string("framebuffer texture: ") + SDL_GetError());
             sdl_ok(SDL_SetTextureBlendMode(texture_.get(), SDL_BLENDMODE_NONE), "texture blend mode");
         }
-#if REGML_PS4
-        OrbisUserServiceInitializeParams params{};
-        params.priority = ORBIS_KERNEL_PRIO_FIFO_LOWEST;
-        sceUserServiceInitialize(&params);
-        int user = -1;
-        if (scePadInit() >= 0 && sceUserServiceGetInitialUser(&user) >= 0) {
-            pad_ = scePadOpen(user, ORBIS_PAD_PORT_TYPE_STANDARD, 0, nullptr);
-            poll_ps4_pad();
-        }
-#else
         if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK) >= 0) {
             controller_subsystem_ = true;
         }
@@ -463,17 +442,12 @@ class VideoWindow {
                 }
             }
         }
-#endif
     }
     ~VideoWindow() {
         if (controller_)
             SDL_GameControllerClose(controller_);
         if (joystick_)
             SDL_JoystickClose(joystick_);
-#if REGML_PS4
-        if (pad_ >= 0)
-            scePadClose(pad_);
-#endif
         if (controller_subsystem_)
             SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK);
 #if !REGML_WIIU
@@ -622,9 +596,6 @@ class VideoWindow {
                 update_gamepad_button(15, (hat & SDL_HAT_RIGHT) != 0);
             }
         }
-#if REGML_PS4
-        poll_ps4_pad();
-#endif
         rebuild_input_state();
         return true;
     }
@@ -697,7 +668,7 @@ class VideoWindow {
     }
     void show_error_reporter(std::string_view title, std::string_view report) noexcept {
         try {
-#if !REGML_PS4 && !REGML_WIIU
+#if !REGML_WIIU
             const std::string details(report);
             const SDL_MessageBoxButtonData buttons[] = {
                 {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, "Close"},
@@ -847,43 +818,6 @@ class VideoWindow {
         else if (axis == SDL_CONTROLLER_AXIS_LEFTY)
             update_axis_pair(38, 40, value, source_held, source_pressed);
     }
-#if REGML_PS4
-    void poll_ps4_pad() {
-        OrbisPadData data{};
-        const bool connected = pad_ >= 0 && scePadReadState(pad_, &data) >= 0 && data.connected;
-        static constexpr std::array<std::uint32_t, 16> masks = {
-            ORBIS_PAD_BUTTON_CROSS,    ORBIS_PAD_BUTTON_CIRCLE, ORBIS_PAD_BUTTON_SQUARE,
-            ORBIS_PAD_BUTTON_TRIANGLE, ORBIS_PAD_BUTTON_L1,     ORBIS_PAD_BUTTON_R1,
-            ORBIS_PAD_BUTTON_L2,       ORBIS_PAD_BUTTON_R2,     ORBIS_PAD_BUTTON_TOUCH_PAD,
-            ORBIS_PAD_BUTTON_OPTIONS,  ORBIS_PAD_BUTTON_L3,     ORBIS_PAD_BUTTON_R3,
-            ORBIS_PAD_BUTTON_UP,       ORBIS_PAD_BUTTON_DOWN,   ORBIS_PAD_BUTTON_LEFT,
-            ORBIS_PAD_BUTTON_RIGHT};
-        gamepad_.connected = connected;
-        for (std::size_t i = 0; i < masks.size(); ++i) {
-            const bool down = connected && (data.buttons & masks[i]);
-            gamepad_.pressed[i] = gamepad_.pressed[i] || (down && !gamepad_.buttons[i]);
-            gamepad_.buttons[i] = down;
-        }
-        const auto axis = [connected](std::uint8_t value) {
-            if (!connected)
-                return 0.0;
-            const double normalized = (static_cast<int>(value) - 128) / 127.0;
-            return std::clamp(normalized, -1.0, 1.0);
-        };
-        gamepad_.axes = {axis(data.leftStick.x), axis(data.leftStick.y), axis(data.rightStick.x),
-                         axis(data.rightStick.y)};
-        const std::array<std::pair<int, int>, 7> keys = {
-            {{'Z', 0}, {'X', 1}, {'C', 2}, {13, 9}, {38, 12}, {40, 13}, {37, 14}}};
-        for (const auto &[key, button] : keys)
-            update_source_key(joystick_buttons_held_, joystick_buttons_pressed_, key,
-                              gamepad_.buttons[button]);
-        update_source_key(joystick_buttons_held_, joystick_buttons_pressed_, 39, gamepad_.buttons[15]);
-        update_source_key(joystick_axes_held_, joystick_axes_pressed_, 37, gamepad_.axes[0] < -0.35);
-        update_source_key(joystick_axes_held_, joystick_axes_pressed_, 39, gamepad_.axes[0] > 0.35);
-        update_source_key(joystick_axes_held_, joystick_axes_pressed_, 38, gamepad_.axes[1] < -0.35);
-        update_source_key(joystick_axes_held_, joystick_axes_pressed_, 40, gamepad_.axes[1] > 0.35);
-    }
-#endif
     void rebuild_input_state() {
         for (std::size_t i = 0; i < held_.size(); ++i) {
             const bool was_held = held_[i];
@@ -1001,9 +935,6 @@ class VideoWindow {
     SDL_GameController *controller_ = nullptr;
     SDL_Joystick *joystick_ = nullptr;
     GamepadState gamepad_{};
-#if REGML_PS4
-    int pad_ = -1;
-#endif
     bool controller_subsystem_ = false;
     KeyboardState held_{}, pressed_{};
     KeyboardState keyboard_held_{}, keyboard_pressed_{};
@@ -1016,9 +947,6 @@ class VideoWindow {
     bool speed_controls_ = false;
 };
 #endif
-#endif
-#if REGML_PS2
-using VideoWindow = Ps2Frontend;
 #endif
 #if REGML_WII && !REGML_WITH_SDL2
 class VideoWindow {
@@ -1218,25 +1146,19 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
     if (options.frame_limit > 1'000'000)
         throw Error(ErrorKind::usage, "frame limit exceeds 1000000");
     trace_stage("load.begin");
-#if REGML_WITH_SDL2 || REGML_WII || REGML_PS2
+#if REGML_WITH_SDL2 || REGML_WII
     std::optional<VideoWindow> video_window;
     if (!options.headless) {
-#if REGML_PS2
-        video_window.emplace(options.hidden, false, options.speed_controls, options.uncapped);
-#else
         video_window.emplace(options.hidden, false, options.speed_controls, options.opengl);
-#endif
     }
 #endif
     trace_stage("video.ready");
     auto show_error = [&](std::string_view title, std::string_view report) {
-#if REGML_WITH_SDL2 && !REGML_WEB && !REGML_WII && !REGML_PS2
+#if REGML_WITH_SDL2 && !REGML_WEB && !REGML_WII
         if (video_window && !options.hidden)
             video_window->show_error_reporter(title, report);
-#elif REGML_WII || REGML_PS2
-#if REGML_WII
+#elif REGML_WII
         report_wii_memory("error: " + std::string(title) + ": " + std::string(report));
-#endif
         if (video_window && !options.hidden) {
             Canvas error_canvas(640, 480);
             draw_console_error(error_canvas, title, report);
@@ -1261,7 +1183,7 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
     trace_stage("session.begin");
     try {
         game = std::make_unique<GameSession>(package, options.seed, options.save_directory,
-#if REGML_WITH_SDL2 || REGML_WII || REGML_PS2
+#if REGML_WITH_SDL2 || REGML_WII
                                              video_window ? video_window->gamepad_state() : GamepadState{},
 #else
                                              GamepadState{},
@@ -1269,19 +1191,15 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
                                              options.start_room, options.boot_frames);
         trace_stage("session.ready", game.get());
     } catch (const Error &error) {
-#if !REGML_PS2
         show_reGML_error(error);
-#endif
         throw;
     } catch (const std::exception &error) {
-#if !REGML_PS2
         show_error("reGML Error", error.what());
-#endif
         throw;
     }
     GameSession &session = *game;
     session.profile_tick(profile.enabled());
-#if (REGML_WITH_SDL2 || REGML_WII) && !REGML_PS2
+#if REGML_WITH_SDL2 || REGML_WII
     if (video_window && video_window->is_opengl())
         session.canvas().gpu_target(true);
 #endif
@@ -1349,15 +1267,11 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
             }
         }
     } else {
-#if REGML_WITH_SDL2 || REGML_WII || REGML_PS2
+#if REGML_WITH_SDL2 || REGML_WII
         trace_stage("video.begin", &session);
         auto &window = *video_window;
         trace_stage("audio.begin", &session);
-#if !REGML_PS2
         AudioDevice audio(session, options.speed_multiplier);
-#else
-        Ps2AudioOutput audio(session);
-#endif
         trace_stage("audio.end", &session);
         auto next = std::chrono::steady_clock::now();
         auto previous_frame = next;
@@ -1377,11 +1291,7 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
             if (!window.poll(&speed_multiplier))
                 break;
             if (speed_multiplier != previous_speed_multiplier)
-#if !REGML_PS2
                 audio.set_speed(speed_multiplier);
-#else
-                (void)previous_speed_multiplier;
-#endif
             input();
             trace_stage("tick", &session);
             const auto tick_begin = profile.enabled() ? Clock::now() : Clock::time_point{};
@@ -1390,9 +1300,7 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
             try {
                 window.tick_game(session, replay.empty() ? nullptr : &replay_keys,
                                  replay.empty() ? nullptr : &replay_pressed);
-#if !REGML_PS2
                 audio.pump();
-#endif
                 tick_end = profile.enabled() ? Clock::now() : Clock::time_point{};
                 if (options.debug_overlay)
                     draw_debug_overlay(session, debug_frame_ms);
@@ -1413,20 +1321,16 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
                 }
 #endif
             } catch (const Error &error) {
-#if !REGML_PS2
                 show_reGML_error(error);
-#endif
                 throw;
             } catch (const std::exception &error) {
-#if !REGML_PS2
                 show_error("reGML Error", error.what());
-#endif
                 throw;
             }
             trace_stage("delay", &session);
             const auto frame_time = std::chrono::duration<double>(1.0 / (session.speed() * speed_multiplier));
             next += std::chrono::duration_cast<std::chrono::steady_clock::duration>(frame_time);
-#if !REGML_PS2 && !REGML_WII
+#if !REGML_WII
             if (!options.hidden) {
                 // skip missed frames instead of racing through the backlog
                 next = std::max(next, std::chrono::steady_clock::now());
@@ -1451,9 +1355,6 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
                                tick_profile.draw_ms, tick_profile);
             }
         }
-#if REGML_PS2
-        session.canvas().gpu_target(false);
-#endif
 #else
         throw Error(ErrorKind::unsupported, "SDL2 backend is unavailable");
 #endif

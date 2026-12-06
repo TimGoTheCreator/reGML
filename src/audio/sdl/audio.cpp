@@ -91,71 +91,6 @@ std::filesystem::path resolve_audio_file(const std::filesystem::path &directory,
     return directory / requested;
 }
 
-std::optional<std::uint64_t> ogg_total_samples(std::span<const std::uint8_t> bytes) {
-    std::size_t offset = 0;
-    std::optional<std::uint64_t> total;
-    while (offset + 27 <= bytes.size()) {
-        if (std::memcmp(bytes.data() + offset, "OggS", 4) != 0 || bytes[offset + 4] != 0)
-            return std::nullopt;
-        const auto segment_count = bytes[offset + 26];
-        if (offset + 27 + segment_count > bytes.size())
-            return std::nullopt;
-        std::size_t page_size = 27 + segment_count;
-        for (std::size_t i = 0; i < segment_count; ++i)
-            page_size += bytes[offset + 27 + i];
-        if (page_size > bytes.size() - offset)
-            return std::nullopt;
-        if (bytes[offset + 5] & 0x04) {
-            std::uint64_t granule = 0;
-            for (int i = 0; i < 8; ++i)
-                granule |= static_cast<std::uint64_t>(bytes[offset + 6 + i]) << (i * 8);
-            if (granule != UINT64_MAX)
-                total = granule;
-        }
-        offset += page_size;
-    }
-    return offset == bytes.size() ? total : std::nullopt;
-}
-
-void normalize_ogg_serial(std::vector<std::uint8_t> &bytes) {
-    std::size_t offset = 0;
-    while (offset + 27 <= bytes.size()) {
-        if (std::memcmp(bytes.data() + offset, "OggS", 4) != 0 || bytes[offset + 4] != 0)
-            return;
-        const auto segment_count = bytes[offset + 26];
-        if (offset + 27 + segment_count > bytes.size())
-            return;
-        std::size_t page_size = 27 + segment_count;
-        for (std::size_t i = 0; i < segment_count; ++i)
-            page_size += bytes[offset + 27 + i];
-        if (page_size > bytes.size() - offset)
-            return;
-
-        const auto serial = static_cast<std::uint32_t>(bytes[offset + 14]) |
-                            (static_cast<std::uint32_t>(bytes[offset + 15]) << 8) |
-                            (static_cast<std::uint32_t>(bytes[offset + 16]) << 16) |
-                            (static_cast<std::uint32_t>(bytes[offset + 17]) << 24);
-        if (serial & 0x80000000u) {
-            auto normalized = serial & 0x7fffffffu;
-            if (normalized == 0)
-                normalized = 1;
-            for (int i = 0; i < 4; ++i)
-                bytes[offset + 14 + i] = static_cast<std::uint8_t>(normalized >> (i * 8));
-
-            std::uint32_t crc = 0;
-            for (std::size_t i = 0; i < page_size; ++i) {
-                const auto byte = i >= 22 && i < 26 ? 0 : bytes[offset + i];
-                crc ^= static_cast<std::uint32_t>(byte) << 24;
-                for (int bit = 0; bit < 8; ++bit)
-                    crc = (crc << 1) ^ ((crc & 0x80000000) ? 0x04c11db7 : 0);
-            }
-            for (int i = 0; i < 4; ++i)
-                bytes[offset + 22 + i] = static_cast<std::uint8_t>(crc >> (i * 8));
-        }
-        offset += page_size;
-    }
-}
-
 bool ogg_first_pages_valid(std::span<const std::uint8_t> bytes) {
     std::size_t offset = 0;
     for (int page_index = 0; page_index < 2; ++page_index) {
@@ -266,9 +201,6 @@ std::string inspect_ogg_headers(std::span<const std::uint8_t> bytes) {
 struct GameAudio::Stream {
     std::span<const std::uint8_t> bytes;
     std::size_t position = 0, begin = 0, count = 0;
-#if REGML_PS2
-    std::size_t decoded_end = 0;
-#endif
     long rate = 0;
     int channels = 0;
     std::ifstream file_stream;
@@ -285,7 +217,7 @@ struct GameAudio::Stream {
         package_length = clip.package_length;
         if (!clip.file_path.empty()) {
             file_path = clip.file_path;
-#if REGML_PS2 || REGML_WIIU
+#if REGML_WIIU
             if (ov_fopen(clip.file_path.c_str(), &ogg_file) < 0)
                 throw Error(ErrorKind::malformed, "streaming Ogg file could not be opened");
             const auto *info = ov_info(&ogg_file, -1);
@@ -359,10 +291,6 @@ struct GameAudio::Stream {
             }
             return static_cast<long>(stream.position);
         };
-#if REGML_PS2
-        callbacks.seek_func = nullptr;
-        callbacks.tell_func = nullptr;
-#endif
         if (ov_open_callbacks(this, &ogg_file, nullptr, 0, callbacks) < 0)
             throw Error(ErrorKind::malformed, "streaming Ogg initialization failed");
         const auto *info = ov_info(&ogg_file, -1);
@@ -376,10 +304,7 @@ struct GameAudio::Stream {
         position = 0;
         begin = 0;
         count = 0;
-#if REGML_PS2
-        decoded_end = 0;
-#endif
-#if REGML_PS2 || REGML_WIIU
+#if REGML_WIIU
         if (!file_path.empty())
             return ov_fopen(file_path.c_str(), &ogg_file) == 0;
 #endif
@@ -389,35 +314,6 @@ struct GameAudio::Stream {
     bool read_frame(double output_frame, float (&out)[2]) noexcept {
         const double input = output_frame * static_cast<double>(rate) / 48000;
         const auto frame = static_cast<std::size_t>(input);
-#if REGML_PS2
-        if (frame < begin) {
-            if (ov_seekable(&ogg_file)) {
-                if (ov_pcm_seek(&ogg_file, static_cast<ogg_int64_t>(frame)) < 0)
-                    return false;
-                begin = frame;
-                count = 0;
-                decoded_end = frame;
-            } else if (!restart()) {
-                return false;
-            }
-        }
-        while (frame >= begin + count) {
-            int section = 0;
-            float **pcm = nullptr;
-            const auto read = ov_read_float(&ogg_file, &pcm, 4096, &section);
-            if (read <= 0)
-                return false;
-            const auto *info = ov_info(&ogg_file, section);
-            if (!info || info->channels != channels || info->rate != rate)
-                return false;
-            begin = decoded_end;
-            count = static_cast<std::size_t>(read);
-            decoded_end += count;
-            for (std::size_t i = 0; i < count; ++i)
-                for (int c = 0; c < channels; ++c)
-                    samples[i * static_cast<std::size_t>(channels) + static_cast<std::size_t>(c)] = pcm[c][i];
-        }
-#else
         if (count == 0 || frame < begin || (!stream_eof && frame + 1 >= begin + count) ||
             (stream_eof && frame >= begin + count)) {
             const bool sequential_edge = !stream_eof && count >= 2 && frame == begin + count - 1;
@@ -464,7 +360,6 @@ struct GameAudio::Stream {
                                 static_cast<std::size_t>(c)] = pcm[c][i];
             }
         }
-#endif
         if (count == 0 || frame < begin || frame >= begin + count)
             return false;
         const auto a = frame - begin, b = std::min(a + 1, count - 1);
@@ -607,10 +502,6 @@ std::string_view GameAudio::sound_name(int sound) const noexcept {
     return found == stream_sounds_.end() ? std::string_view{} : std::string_view{found->second.name};
 }
 std::unique_ptr<GameAudio::Clip> GameAudio::decode(std::vector<std::uint8_t> owned_bytes) {
-#if REGML_PS2
-    if (owned_bytes.size() >= 4 && std::memcmp(owned_bytes.data(), "OggS", 4) == 0)
-        normalize_ogg_serial(owned_bytes);
-#endif
     const std::span<const std::uint8_t> bytes(owned_bytes);
     std::vector<float> source;
     long rate = 0;
@@ -645,10 +536,6 @@ std::unique_ptr<GameAudio::Clip> GameAudio::decode(std::vector<std::uint8_t> own
         callbacks.tell_func = [](void *context) -> long {
             return static_cast<long>(static_cast<Reader *>(context)->position);
         };
-#if REGML_PS2
-        callbacks.seek_func = nullptr;
-        callbacks.tell_func = nullptr;
-#endif
         OggVorbis_File file{};
         const int open_result = ov_open_callbacks(&reader, &file, nullptr, 0, callbacks);
         if (open_result < 0)
@@ -667,13 +554,6 @@ std::unique_ptr<GameAudio::Clip> GameAudio::decode(std::vector<std::uint8_t> own
         if (channels < 1 || channels > 2 || rate < 1 || rate > 192000)
             throw Error(ErrorKind::unsupported, "unsupported Ogg channel/rate profile");
         auto total = ov_pcm_total(&file, -1);
-#if REGML_PS2
-        if (total <= 0) {
-            if (const auto samples = ogg_total_samples(bytes);
-                samples && *samples <= static_cast<std::uint64_t>(INT64_MAX))
-                total = static_cast<ogg_int64_t>(*samples);
-        }
-#endif
         if (total <= 0 || total > 100'000'000 / channels)
             throw Error(ErrorKind::unsupported, "Ogg duration exceeds clip limit");
 #if REGML_WII
@@ -788,18 +668,12 @@ GameAudio::Clip *GameAudio::load(int id) {
     const auto data = audio_data(sound);
     const auto path = !data && !sound.filename.empty() ? resolve_audio_file(directory_, sound.filename)
                                                        : std::filesystem::path{};
-#if REGML_WII || REGML_PS2
+#if REGML_WII
     if (!data && !path.empty()) {
         std::ifstream input(path, std::ios::binary);
         char signature[4]{};
         input.read(signature, sizeof(signature));
         if (input && std::memcmp(signature, "OggS", sizeof(signature)) == 0) {
-#if REGML_PS2
-            auto clip = decode(read_audio(id));
-            clip->gain = sound.gain;
-            sound.clip = std::move(clip);
-            return sound.clip.get();
-#else
             OggVorbis_File file{};
             const auto path_text = path.string();
             const int open_result = ov_fopen(path_text.c_str(), &file);
@@ -819,21 +693,10 @@ GameAudio::Clip *GameAudio::load(int id) {
                     return sound.clip.get();
                 }
                 ov_clear(&file);
-            } else {
-#if REGML_PS2
-                auto clip = std::make_unique<Clip>();
-                clip->silent = true;
-                clip->streamed_frames = 48'000 * 60 * 60;
-                clip->gain = sound.gain;
-                sound.clip = std::move(clip);
-                return sound.clip.get();
-#endif
             }
-#endif
         }
     }
 #endif
-#if !REGML_PS2
     if (!data && !path.empty()) {
         auto clip = std::make_unique<Clip>();
         clip->file_path = path.string();
@@ -858,31 +721,16 @@ GameAudio::Clip *GameAudio::load(int id) {
             return sound.clip.get();
         }
     }
-#endif
     if (data) {
         const auto signature =
             data->package->read_bytes(data->offset, std::min<std::size_t>(data->length, 4));
         if (signature.size() == 4 && std::memcmp(signature.data(), "OggS", 4) == 0) {
-#if REGML_PS2
-            auto clip = decode(data->package->read_bytes(data->offset, data->length));
-            clip->gain = sound.gain;
-            sound.clip = std::move(clip);
-            return sound.clip.get();
-#else
             auto clip = std::make_unique<Clip>();
             clip->package = data->package;
             clip->package_offset = data->offset;
             clip->package_length = data->length;
             Stream probe(*clip);
             auto total = ov_pcm_total(&probe.ogg_file, -1);
-#if REGML_PS2
-            if (total <= 0 && data->length <= 100'000'000) {
-                const auto bytes = data->package->read_bytes(data->offset, data->length);
-                if (const auto samples = ogg_total_samples(bytes);
-                    samples && *samples <= static_cast<std::uint64_t>(INT64_MAX))
-                    total = static_cast<ogg_int64_t>(*samples);
-            }
-#endif
             if (!probe.rate || probe.channels < 1 || probe.channels > 2 || total <= 0 ||
                 total > 100'000'000 / probe.channels)
                 throw Error(ErrorKind::unsupported, "audio-group Ogg duration exceeds clip limit",
@@ -894,7 +742,6 @@ GameAudio::Clip *GameAudio::load(int id) {
             clip->gain = sound.gain;
             sound.clip = std::move(clip);
             return sound.clip.get();
-#endif
         }
     }
     sound.clip = decode(read_audio(id));

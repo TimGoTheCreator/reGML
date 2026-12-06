@@ -1,5 +1,4 @@
 #include "canvas.hpp"
-#include "platform/ps2/gpu.hpp"
 #include "platform/wii/gpu.hpp"
 #if REGML_GLMODERN
 #include "glmodern/gl_gpu.hpp"
@@ -695,7 +694,7 @@ void Canvas::release_readback_scratch() const noexcept {
 #endif
 }
 void Canvas::gpu_target(bool enabled) {
-#if REGML_WII || REGML_PS2 || REGML_GLMODERN || REGML_GX2
+#if REGML_WII || REGML_GLMODERN || REGML_GX2
     if (enabled == gpu_)
         return;
     if (enabled) {
@@ -736,9 +735,6 @@ void Canvas::gpu_target(bool enabled) {
             wii_gpu_surface_bind(gpu_surface_id(), width_, height_);
         wii_gpu_readback(width_, height_, pixels_);
         gpu_surface_.reset();
-#elif REGML_PS2
-        if (!ps2_gpu_readback(pixels_))
-            std::fill(pixels_.begin(), pixels_.end(), 0xff000000);
 #elif REGML_GLMODERN
         glmodern::gl_gpu_readback(width_, height_, pixels_);
         gpu_surface_.reset();
@@ -886,8 +882,6 @@ bool Canvas::gpu_readback(std::span<std::uint32_t> pixels) const noexcept {
     if (gpu_target())
         wii_gpu_surface_bind(gpu_surface_id(), width_, height_);
     return wii_gpu_readback(width_, height_, pixels);
-#elif REGML_PS2
-    return ps2_gpu_readback(pixels);
 #elif REGML_GLMODERN
     if (gpu_target())
         glmodern::gl_gpu_surface_bind(gpu_surface_id(), width_, height_);
@@ -907,9 +901,6 @@ std::uint32_t Canvas::pixel(int x, int y) const {
 #if REGML_WII
     if (gpu_)
         return wii_gpu_surface_pixel(gpu_surface_id(), x, y);
-#elif REGML_PS2
-    if (gpu_)
-        return ps2_gpu_pixel(x, y);
 #elif REGML_GLMODERN
     if (gpu_)
         return glmodern::gl_gpu_surface_pixel(gpu_surface_id(), x, y);
@@ -933,11 +924,6 @@ void Canvas::clear(std::uint32_t bgr, double alpha) {
         }
         wii_gpu_begin();
         wii_gpu_box(0, 0, width_, height_, argb);
-        return;
-    }
-#elif REGML_PS2
-    if (gpu_) {
-        ps2_gpu_box(0, 0, width_, height_, argb);
         return;
     }
 #elif REGML_GLMODERN
@@ -1029,14 +1015,6 @@ void Canvas::rgba_pixel_tinted(int x, int y, std::uint32_t rgba, unsigned tint, 
         for (unsigned shift : {0U, 8U, 16U})
             rgb |= ((rgba >> shift & 255) * (tint >> shift & 255) / 255) << shift;
         wii_gpu_box(x, y, 1, 1, (source_alpha << 24) | rgb);
-        return;
-    }
-#elif REGML_PS2
-    if (gpu_) {
-        unsigned rgb = 0;
-        for (unsigned shift : {0U, 8U, 16U})
-            rgb |= ((rgba >> shift & 255) * (tint >> shift & 255) / 255) << shift;
-        ps2_gpu_box(x, y, 1, 1, (source_alpha << 24) | rgb);
         return;
     }
 #elif REGML_GLMODERN
@@ -1299,11 +1277,6 @@ void Canvas::rgba_span(int x, int y, int count, std::uint32_t rgba, unsigned tin
         wii_gpu_box(x, y, end - x, 1, (alpha << 24) | (red << 16) | (green << 8) | blue);
         return;
     }
-#elif REGML_PS2
-    if (gpu_) {
-        ps2_gpu_box(x, y, end - x, 1, (alpha << 24) | (red << 16) | (green << 8) | blue);
-        return;
-    }
 #elif REGML_GLMODERN
     if (gpu_) {
         glmodern::gl_gpu_box(x, y, end - x, 1, (alpha << 24) | (red << 16) | (green << 8) | blue);
@@ -1436,13 +1409,6 @@ void Canvas::blit_rgba(std::span<const std::uint32_t> source,
         }
         return;
     }
-#if REGML_PS2
-    if (gpu_) {
-        ps2_gpu_image(source, source_width, source_x, source_y, width, height, destination_x, destination_y,
-                      width, height, 0, tint, opacity);
-        return;
-    }
-#endif
     const bool plain = tint == 0xffffff && opacity == 1;
     const double clamped_opacity = std::clamp(opacity, 0.0, 1.0);
     const unsigned tint_red = (tint >> 16) & 255;
@@ -1816,20 +1782,6 @@ void Canvas::draw_surface(const Canvas &source,
         }
         return;
     }
-#elif REGML_PS2
-    if (gpu_) {
-        if (&source == this) {
-            readback_scratch_.resize(static_cast<std::size_t>(width_) * height_);
-            if (!gpu_readback(readback_scratch_))
-                return;
-            ps2_gpu_image(readback_scratch_, source.width_, 0, 0, source.width_, source.height_, x, y,
-                          source.width_ * sx, source.height_ * sy, angle, to_rgb(tint), opacity);
-        } else {
-            ps2_gpu_image(source.pixels_, source.width_, 0, 0, source.width_, source.height_, x, y,
-                          source.width_ * sx, source.height_ * sy, angle, to_rgb(tint), opacity);
-        }
-        return;
-    }
 #elif REGML_GLMODERN
     if (gpu_) {
         if (source.gpu_surface_id() != 0 && &source != this) {
@@ -2018,15 +1970,6 @@ void Canvas::draw_surface_part(const Canvas &source,
         }
         return;
     }
-#elif REGML_PS2
-    if (gpu_) {
-        ps2_gpu_image(source.pixels_, source.width_, static_cast<int>(std::floor(source_left)),
-                      static_cast<int>(std::floor(source_top)),
-                      static_cast<int>(std::ceil(source_right) - std::floor(source_left)),
-                      static_cast<int>(std::ceil(source_bottom) - std::floor(source_top)), draw_x, draw_y,
-                      draw_width, draw_height, 0, to_rgb(tint), opacity);
-        return;
-    }
 #elif REGML_GLMODERN
     if (gpu_) {
         if (source.gpu_surface_id() != 0 && &source != this) {
@@ -2165,7 +2108,7 @@ void Canvas::copy_surface_part(const Canvas &source,
     const double source_right = clipped_right * source_scale;
     const double source_bottom = clipped_bottom * source_scale;
 
-#if REGML_WII || REGML_PS2 || REGML_GLMODERN || REGML_GX2
+#if REGML_WII || REGML_GLMODERN || REGML_GX2
     if (gpu_) {
         const int src_l = static_cast<int>(std::floor(source_left));
         const int src_t = static_cast<int>(std::floor(source_top));
@@ -2206,18 +2149,6 @@ void Canvas::copy_surface_part(const Canvas &source,
                           draw_width, draw_height, 0, 0xffffff, 1.0);
         }
         restore_wii_state();
-        return;
-#elif REGML_PS2
-        if (&source == this) {
-            readback_scratch_.resize(static_cast<std::size_t>(source.width_) * source.height_);
-            if (!source.gpu_readback(readback_scratch_))
-                return;
-            ps2_gpu_image(readback_scratch_, source.width_, src_l, src_t, src_w, src_h, draw_x, draw_y,
-                          draw_width, draw_height, 0, 0xffffff, 1.0);
-        } else {
-            ps2_gpu_image(source.pixels_, source.width_, src_l, src_t, src_w, src_h, draw_x, draw_y,
-                          draw_width, draw_height, 0, 0xffffff, 1.0);
-        }
         return;
 #elif REGML_GLMODERN
         auto restore_gl_state = [&]() {
@@ -2407,11 +2338,6 @@ void Canvas::plot_in_bounds(int x, int y) {
         wii_gpu_box(x, y, 1, 1, (alpha_ << 24) | rgb_);
         return;
     }
-#elif REGML_PS2
-    if (gpu_) {
-        ps2_gpu_box(x, y, 1, 1, (alpha_ << 24) | rgb_);
-        return;
-    }
 #elif REGML_GLMODERN
     if (gpu_) {
         glmodern::gl_gpu_box(x, y, 1, 1, (alpha_ << 24) | rgb_);
@@ -2455,11 +2381,6 @@ void Canvas::plot_span_in_bounds(int left, int right, int y) {
 #if REGML_WII
     if (gpu_) {
         wii_gpu_box(left, y, right - left, 1, (alpha_ << 24) | rgb_);
-        return;
-    }
-#elif REGML_PS2
-    if (gpu_) {
-        ps2_gpu_box(left, y, right - left, 1, (alpha_ << 24) | rgb_);
         return;
     }
 #elif REGML_GLMODERN
@@ -2543,11 +2464,6 @@ void Canvas::rectangle(double x1, double y1, double x2, double y2, bool outline)
             return;
         }
     }
-#elif REGML_PS2
-    if (gpu_ && !outline) {
-        ps2_gpu_box(l, t, r - l, b - t, (alpha_ << 24) | rgb_);
-        return;
-    }
 #elif REGML_GLMODERN
     if (gpu_) {
         if (!outline) {
@@ -2605,11 +2521,6 @@ void Canvas::rectangle(double x1, double y1, double x2, double y2, bool outline)
 #if REGML_WII
         if (gpu_) {
             wii_gpu_box(first, y, last - first, 1, rgba);
-            return;
-        }
-#elif REGML_PS2
-        if (gpu_) {
-            ps2_gpu_box(first, y, last - first, 1, rgba);
             return;
         }
 #elif REGML_GLMODERN
@@ -2682,11 +2593,6 @@ void Canvas::circle(double x, double y, double radius, bool outline) {
 #if REGML_WII
     if (gpu_) {
         wii_gpu_circle(x, y, radius, outline, (alpha_ << 24) | rgb_);
-        return;
-    }
-#elif REGML_PS2
-    if (gpu_) {
-        ps2_gpu_circle(x, y, radius, outline, (alpha_ << 24) | rgb_);
         return;
     }
 #elif REGML_GLMODERN
@@ -2794,13 +2700,6 @@ void Canvas::ellipse(double x1, double y1, double x2, double y2, bool outline) {
     const double radius_y = (bottom_edge - top_edge) / 2;
     if (radius_x <= 0 || radius_y <= 0)
         return;
-#if REGML_PS2
-    if (gpu_) {
-        if (!alpha_test_enabled_ || alpha_ > alpha_test_ref_)
-            ps2_gpu_ellipse(left_edge, top_edge, right_edge, bottom_edge, outline, (alpha_ << 24) | rgb_);
-        return;
-    }
-#endif
     const int left = static_cast<int>(std::clamp(std::floor(left_edge), 0.0, static_cast<double>(width_)));
     const int right = static_cast<int>(std::clamp(std::ceil(right_edge), 0.0, static_cast<double>(width_)));
     const int top = static_cast<int>(std::clamp(std::floor(top_edge), 0.0, static_cast<double>(height_)));
@@ -2901,14 +2800,6 @@ void Canvas::round_rectangle(
         rectangle(x1, y1, x2, y2, outline);
         return;
     }
-#if REGML_PS2
-    if (gpu_) {
-        if (!alpha_test_enabled_ || alpha_ > alpha_test_ref_)
-            ps2_gpu_round_rectangle(left_edge, top_edge, right_edge, bottom_edge, x_radius, y_radius, outline,
-                                    (alpha_ << 24) | rgb_);
-        return;
-    }
-#endif
     const double center_x = (left_edge + right_edge) / 2;
     const double center_y = (top_edge + bottom_edge) / 2;
     const int left = static_cast<int>(std::clamp(std::floor(left_edge), 0.0, static_cast<double>(width_)));
@@ -3014,19 +2905,6 @@ void Canvas::line(double x1, double y1, double x2, double y2, double width) {
         const unsigned rgba = (alpha_ << 24) | rgb_;
         wii_gpu_triangle(x1 + nx, y1 + ny, x2 + nx, y2 + ny, x2 - nx, y2 - ny, rgba);
         wii_gpu_triangle(x1 + nx, y1 + ny, x2 - nx, y2 - ny, x1 - nx, y1 - ny, rgba);
-        return;
-    }
-#elif REGML_PS2
-    if (gpu_) {
-        const double dx = x2 - x1, dy = y2 - y1, length = std::hypot(dx, dy);
-        if (length == 0) {
-            ps2_gpu_box(x1, y1, width, width, (alpha_ << 24) | rgb_);
-            return;
-        }
-        const double nx = -dy / length * width / 2, ny = dx / length * width / 2;
-        const auto rgba = (alpha_ << 24) | rgb_;
-        ps2_gpu_triangle(x1 + nx, y1 + ny, x2 + nx, y2 + ny, x2 - nx, y2 - ny, rgba);
-        ps2_gpu_triangle(x1 + nx, y1 + ny, x2 - nx, y2 - ny, x1 - nx, y1 - ny, rgba);
         return;
     }
 #elif REGML_GLMODERN
@@ -3138,11 +3016,6 @@ void Canvas::triangle(double x1, double y1, double x2, double y2, double x3, dou
         wii_gpu_triangle(x1, y1, x2, y2, x3, y3, (alpha_ << 24) | rgb_);
         return;
     }
-#elif REGML_PS2
-    if (gpu_) {
-        ps2_gpu_triangle(x1, y1, x2, y2, x3, y3, (alpha_ << 24) | rgb_);
-        return;
-    }
 #elif REGML_GLMODERN
     if (gpu_) {
         glmodern::gl_gpu_triangle(x1, y1, x2, y2, x3, y3, (alpha_ << 24) | rgb_);
@@ -3226,58 +3099,12 @@ void Canvas::text(
     const double anchor_x = x * scale, anchor_y = y * scale;
     const double inverse_width = sine != 0 ? 1.0 / (sx * scale) : 0;
     const double inverse_height = sine != 0 ? 1.0 / (sy * scale) : 0;
-#if REGML_PS2
-    const bool ps2_text_atlas = gpu_ && ps2_gpu_text_atlas_ready();
-    std::array<Ps2TextGlyph, 64> ps2_text_batch{};
-    std::size_t ps2_text_count = 0;
-    const auto flush_ps2_text = [&] {
-        if (ps2_text_count) {
-            ps2_gpu_text_glyphs(std::span<const Ps2TextGlyph>(ps2_text_batch.data(), ps2_text_count),
-                                (alpha_ << 24) | rgb_, angle != 0 || sx <= 0 || sy <= 0);
-            ps2_text_count = 0;
-        }
-    };
-#endif
     for (char c : value) {
         if (newline(c)) {
             pen_x = -width * halign / 2.0;
             pen_y += 9 * font_scale_;
             continue;
         }
-#if REGML_PS2
-        if (ps2_text_atlas) {
-            const double left = pen_x, right = pen_x + 5 * font_scale_;
-            const double top = pen_y, bottom = pen_y + 7 * font_scale_;
-            if (c == ' ') {
-                pen_x += 6 * font_scale_;
-                continue;
-            }
-            const auto transform_x = [&](double px, double py) {
-                return anchor_x + (px * sx * cosine + py * sy * sine) * scale;
-            };
-            const auto transform_y = [&](double px, double py) {
-                return anchor_y + (-px * sx * sine + py * sy * cosine) * scale;
-            };
-            const std::array<double, 8> corners = {transform_x(left, top),     transform_y(left, top),
-                                                   transform_x(right, top),    transform_y(right, top),
-                                                   transform_x(right, bottom), transform_y(right, bottom),
-                                                   transform_x(left, bottom),  transform_y(left, bottom)};
-            const double min_x = std::min({corners[0], corners[2], corners[4], corners[6]});
-            const double max_x = std::max({corners[0], corners[2], corners[4], corners[6]});
-            const double min_y = std::min({corners[1], corners[3], corners[5], corners[7]});
-            const double max_y = std::max({corners[1], corners[3], corners[5], corners[7]});
-            if (max_x > 0 && max_y > 0 && min_x < width_ && min_y < height_) {
-                auto &glyph = ps2_text_batch[ps2_text_count++];
-                glyph.character = static_cast<unsigned char>(c);
-                for (std::size_t i = 0; i < corners.size(); ++i)
-                    glyph.corners[i] = static_cast<float>(corners[i]);
-                if (ps2_text_count == ps2_text_batch.size())
-                    flush_ps2_text();
-            }
-            pen_x += 6 * font_scale_;
-            continue;
-        }
-#endif
         const auto &shape = glyph_shape(static_cast<unsigned char>(c));
         for (int i = 0; i < shape.count; ++i) {
             const auto &rectangle_shape = shape.rectangles[static_cast<std::size_t>(i)];
@@ -3304,14 +3131,6 @@ void Canvas::text(
             const double max_x = *std::max_element(std::begin(corners_x), std::end(corners_x));
             const double min_y = *std::min_element(std::begin(corners_y), std::end(corners_y));
             const double max_y = *std::max_element(std::begin(corners_y), std::end(corners_y));
-#if REGML_PS2
-            if (gpu_) {
-                if (max_x > 0 && max_y > 0 && min_x < width_ && min_y < height_)
-                    ps2_gpu_quad(corners_x[0], corners_y[0], corners_x[1], corners_y[1], corners_x[3],
-                                 corners_y[3], corners_x[2], corners_y[2], (alpha_ << 24) | rgb_);
-                continue;
-            }
-#endif
             const int x0 = static_cast<int>(std::clamp(std::floor(min_x), 0.0, static_cast<double>(width_)));
             const int x1 = static_cast<int>(std::clamp(std::ceil(max_x), 0.0, static_cast<double>(width_)));
             const int y0 = static_cast<int>(std::clamp(std::floor(min_y), 0.0, static_cast<double>(height_)));
@@ -3330,9 +3149,6 @@ void Canvas::text(
         }
         pen_x += 6 * font_scale_;
     }
-#if REGML_PS2
-    flush_ps2_text();
-#endif
     if (profile_text_)
         text_profile_ms_ +=
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - profile_start)
@@ -3413,11 +3229,6 @@ std::uint64_t Canvas::hash() const noexcept {
             for (int y = 0; y < height_; ++y)
                 for (int x = 0; x < width_; ++x)
                     add_pixel(wii_gpu_surface_pixel(gpu_surface_id(), x, y));
-            return value;
-#elif REGML_PS2
-            for (int y = 0; y < height_; ++y)
-                for (int x = 0; x < width_; ++x)
-                    add_pixel(ps2_gpu_pixel(x, y));
             return value;
 #elif REGML_GLMODERN
             for (int y = 0; y < height_; ++y)

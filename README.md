@@ -12,10 +12,8 @@
 
 A GameMaker bytecode runner and package inspector in C++.
 
-Package inspection reads v14-v17 layouts.
-
-Decoding & disasm cover v15-v17.
-v17 is supported, but not every GameMaker feature is implemented yet. DELTARUNE has been tried.
+Package inspection reads v14-v17 layouts. Decoding and disassembly cover v15-v17.
+Not every GameMaker feature is implemented yet.
 
 ## Table of Contents
 
@@ -24,7 +22,6 @@ v17 is supported, but not every GameMaker feature is implemented yet. DELTARUNE 
 - [Build](#build)
   - [CMake](#cmake)
   - [Web / GX.games](#web--gxgames)
-- [PlayStation 4](#playstation-4)
 - [Run](#run)
 - [Wii U](#wii-u)
   - [SD card](#sd-card)
@@ -65,13 +62,11 @@ v17 is supported, but not every GameMaker feature is implemented yet. DELTARUNE 
 
 | Platform | Status | Details |
 | :--- | :--- | :--- |
-| **Desktop (SDL)** | Fully Working | Windows, Linux, and macOS / Requires C++20, CMake 3.22+, libpng, zlib, libvorbisfile, and SDL2 |
-| **Nintendo Wii U** | Fully Working | Uses devkitPro and MSYS2 terminal / Outputs `.rpx` and `.wuhb` |
-| **Web / GX.games** | Fully Working | Build with the Emscripten SDK installed and activated (Saves are in the browser!!!) |
-| **Android** | Semi-Working | Requires building the Android JNI library / Still unstable |
-| **PlayStation 4** | Partial | Uses OpenOrbis / Requires manual `.pkg` creation, only builds the payload |
-| **Nintendo Wii** | Glooby | Uses libogc and direct GX render / Sometimes doesn't even boot up |
-| **PlayStation 2** | Glooby | Sometimes doesn't even boot up / Compiles, but currently runs out of memory |
+| **Desktop (SDL)** | Working | Windows, Linux, and macOS / OpenGL + software fallback, requires C++20, CMake 3.22+, libpng, zlib, libvorbisfile, and SDL2 |
+| **Nintendo Wii U** | Working | Uses devkitPro (`wiiu-dev`) / GX2 hardware rendering, outputs `.rpx` and `.wuhb` |
+| **Web / GX.games** | Working | Build with the Emscripten SDK installed and activated (saves are stored in the browser) |
+| **Nintendo Wii** | Partial | Uses libogc and GX hardware rendering / tested on Dolphin, tighter RAM limits than Wii U |
+| **Android** | Semi-Working | Requires building the Android JNI library / still unstable |
 
 ## Build
 
@@ -96,7 +91,7 @@ cmake --build build/miniaudio --config Release
 
 ```
 
-(It only replaces the output device. Decoding and mixing still use audio/SDL. Wii, Wii U, and PS2 builds do not support this.)
+(It only replaces the output device. Decoding and mixing still use audio/SDL. Wii and Wii U builds do not support this.)
 
 OpenAL can also be selected for desktop audio output: Install OpenAL-Soft, then configure with `-DREGML_OPENAL=ON`.
 The decode/mix story is the same as SDL.
@@ -112,21 +107,6 @@ cmake --build build/web
 ```
 
 Once the build finishes, upload index.html, index.js, & index.wasm from build/web as a web game on GX.games. When it opens, pick the folder that has data.win and the game's external files. (Saves are in the browser!!!)
-
-## PlayStation 4
-
-The PS4 target uses OpenOrbis and its SDL2 port. Install OpenOrbis, clang, lld, and Ninja. Put PS4 builds of libpng 1.6, zlib, libvorbisfile, Vorbis, and Ogg in the folder you set in REGML_PS4_DEPS_ROOT. If the game uses BZ2-QOI textures, add BZip2 there too. Set OO_PS4_TOOLCHAIN to the OpenOrbis folder. REGML_PS4_SDL2_ROOT can point to a separate SDL-PS4 install, and defaults to OO_PS4_TOOLCHAIN.
-
-```powershell
-cmake -S . -B build/ps4 -G Ninja `
-  --toolchain cmake/toolchains/ps4-openorbis.cmake `
-  -DREGML_PS4=ON -DREGML_SDL2=ON `
-  -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release
-cmake --build build/ps4
-
-```
-
-That creates build/ps4/regml.elf, build/ps4/regml.oelf, and build/ps4/eboot.bin. The game pkg loads from /app0/data.win and saves go under /data/reGML/saves. This build only makes the executable payload. However, it doesn't create a .pkg installer.
 
 ## Run
 
@@ -182,7 +162,7 @@ Saves: `sd:/wiiu/apps/reGML/saves/`
 
 ### Cemu
 
-Was tested with Cemu v2.6.
+Tested with Cemu v2.6.
 
 1. Put the `data.win` and external files in `sdcard/reGML/` inside the Cemu dir.
 2. Configure a Wii U GamePad in Input settings.
@@ -197,14 +177,9 @@ Was tested with Cemu v2.6.
 | X / Y | C |
 | Start | Enter |
 
-The Trace logs and input scripts: [docs/wiiu.md](https://www.google.com/search?q=docs/wiiu.md)
-
 ## Wii
 
-The Wii build uses libogc for video, input, & audio, with direct GX render. The VM is shared with desktop and Wii U. SDL2 isn't linked:
-Wii code is in `src/platform/wii/`.
-
-[GX renderer](https://www.google.com/search?q=docs/wii-gx.md) ? [Optional 240p builds](https://www.google.com/search?q=docs/240p.md)
+The Wii build uses libogc for video, input, and audio, with GX hardware rendering. The VM is shared with desktop and Wii U. SDL2 isn't linked. Wii code is in `src/platform/wii/`.
 
 Install devkitPro and run these in its MSYS2 terminal:
 
@@ -222,7 +197,7 @@ Copy it to `sd:/apps/reGML/boot.dol` and launch it from the Homebrew Channel. Pu
 
 For the debug HUD, put an empty `regml-debug.enabled` file beside `data.win`.
 
-Wii hardware and Dolphin have not been tested. Rendering still uses the software framebuffer.
+Tested on Dolphin. Games with large asset footprints can still hit Wii RAM limits.
 
 ## Tools
 

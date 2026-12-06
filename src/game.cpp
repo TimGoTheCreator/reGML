@@ -27,9 +27,6 @@
 #include "platform/wii/gpu.hpp"
 #include "platform/wii/host.hpp"
 #endif
-#if REGML_PS2
-#include "platform/ps2/gpu.hpp"
-#endif
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -58,17 +55,6 @@
 #if REGML_WITH_SDL2
 #include <SDL2/SDL.h>
 #endif
-#if REGML_PS2
-#include <cstdio>
-#include <malloc.h>
-extern "C" {
-volatile std::uint32_t regml_ps2_active_pc = 0;
-volatile std::uint32_t regml_ps2_active_opcode = 0;
-volatile std::uint32_t regml_ps2_active_symbol = 0;
-const char *regml_ps2_active_code_name = "";
-volatile std::uint32_t regml_ps2_active_code_name_length = 0;
-}
-#endif
 namespace regml {
 namespace {
 template <class Map, class Key> auto heterogeneous_find(Map &map, const Key &key) {
@@ -85,46 +71,6 @@ template <class Map, class Key> auto heterogeneous_find(Map &map, const Key &key
 
 struct GameChangeRequested {};
 
-#if REGML_PS2
-void ps2_memory_trace(std::string_view stage, std::size_t position = 0, std::size_t map_entries = 0) {
-    static const bool enabled = [] {
-        auto *marker = std::fopen("host:reGML/regml-trace.enabled", "r");
-        if (!marker)
-            marker = std::fopen("host:reGML/regml-profile.enabled", "r");
-        if (!marker)
-            return false;
-        std::fclose(marker);
-        return true;
-    }();
-    if (!enabled)
-        return;
-    const auto memory = mallinfo();
-    if (auto *log = std::fopen("host:reGML/regml-load.log", "a")) {
-        std::fprintf(log, "%.*s at %u heap=%u free=%u arena=%u maps=%u\n", static_cast<int>(stage.size()),
-                     stage.data(), static_cast<unsigned>(position), static_cast<unsigned>(memory.uordblks),
-                     static_cast<unsigned>(memory.fordblks), static_cast<unsigned>(memory.arena),
-                     static_cast<unsigned>(map_entries));
-        std::fclose(log);
-    }
-}
-void ps2_error_trace(std::string_view stage, std::size_t position, std::string_view message) {
-    if (auto *log = std::fopen("host:reGML/regml-error.log", "a")) {
-        std::fprintf(log, "%.*s at %u: %.*s\n", static_cast<int>(stage.size()), stage.data(),
-                     static_cast<unsigned>(position), static_cast<int>(message.size()), message.data());
-        std::fclose(log);
-    }
-}
-void ps2_oom_trace(const char *stage, std::size_t frame, std::size_t map_entries) {
-    const auto memory = mallinfo();
-    if (auto *log = std::fopen("host:reGML/regml-error.log", "a")) {
-        std::fprintf(log, "out of memory during %s frame=%u heap=%u free=%u arena=%u maps=%u\n", stage,
-                     static_cast<unsigned>(frame), static_cast<unsigned>(memory.uordblks),
-                     static_cast<unsigned>(memory.fordblks), static_cast<unsigned>(memory.arena),
-                     static_cast<unsigned>(map_entries));
-        std::fclose(log);
-    }
-}
-#endif
 #if REGML_WII || REGML_LOW_MEMORY
 constexpr bool build_instruction_index = false;
 constexpr bool lazy_programs = true;
@@ -147,9 +93,6 @@ void wiiu_load_trace(std::string_view stage) {
 void wiiu_load_trace(std::string_view) {}
 #endif
 template <class Factory> auto load_stage(std::string_view name, Factory factory) {
-#if REGML_PS2
-    ps2_memory_trace(name);
-#endif
 #if REGML_WII
     struct MemoryReport {
         std::string_view name;
@@ -504,7 +447,7 @@ struct GifCapture {
     std::size_t bytes = 0;
     std::vector<GifFrame> frames;
 };
-#if REGML_PS2 || REGML_LOW_MEMORY
+#if REGML_LOW_MEMORY
 constexpr std::size_t gif_capture_limit = 4 * 1024 * 1024;
 #else
 constexpr std::size_t gif_capture_limit = 32 * 1024 * 1024;
@@ -980,7 +923,6 @@ struct GameSession::Impl {
     int draw_font = -1, halign = 0, valign = 0;
     std::chrono::steady_clock::time_point start_time = std::chrono::steady_clock::now();
     std::size_t frame = 0, instruction_count = 0, depth = 0, event_budget = 0;
-    bool graphics_prefetch_pending = false;
     std::array<std::size_t, 128> active_program_stack{};
     bool profile_tick_timing = false;
     double last_logic_ms = 0, last_draw_ms = 0;
@@ -1152,11 +1094,7 @@ struct GameSession::Impl {
         // instructions already have the IDs they need, so we can drop these lookup maps now
         std::unordered_map<std::size_t, std::size_t>{}.swap(linked.variable_at);
         std::unordered_map<std::size_t, std::size_t>{}.swap(linked.function_at);
-#if REGML_PS4
-        constexpr std::int32_t os_type = 14;
-#else
         constexpr std::int32_t os_type = 0;
-#endif
         engine = {{"os_type", os_type},
                   {"os_version", std::int32_t{0}},
                   {"os_browser", std::int32_t{-1}},
@@ -1181,13 +1119,6 @@ struct GameSession::Impl {
                   {"mouse_x", 0.0},
                   {"mouse_y", 0.0},
                   {"mouse_button", std::int32_t{0}}};
-#if REGML_PS4
-        if (!globals.contains("savedata")) {
-            const int savedata = next_ds++;
-            maps.try_emplace(savedata);
-            globals["savedata"] = std::int32_t{savedata};
-        }
-#endif
         load_stage("global initialization", [&] {
             for (const int code : global_initializers)
                 execute(code, {}, {});
@@ -1205,7 +1136,7 @@ struct GameSession::Impl {
             globals.try_emplace("savedata_async_id", std::int32_t{-1});
             globals.try_emplace("lang", std::string("en"));
             globals.try_emplace("debug", false);
-#if REGML_WIIU || REGML_WII || REGML_PS4 || REGML_PS2
+#if REGML_WIIU || REGML_WII
             globals.try_emplace("is_console", true);
 #else
             globals.try_emplace("is_console", false);
@@ -3108,56 +3039,6 @@ struct GameSession::Impl {
         }
 #endif
     }
-    void prefetch_room_graphics() {
-#if REGML_PS2
-        if (current_room < 0 || static_cast<std::size_t>(current_room) >= rooms.size())
-            return;
-        const auto &room = rooms[static_cast<std::size_t>(current_room)];
-        struct PrefetchKey {
-            int sprite;
-            std::uint64_t frame;
-            bool operator==(const PrefetchKey &) const = default;
-        };
-        struct PrefetchHash {
-            std::size_t operator()(const PrefetchKey &key) const noexcept {
-                const auto sprite = std::hash<int>{}(key.sprite);
-                const auto frame = std::hash<std::uint64_t>{}(key.frame);
-                return sprite ^ (frame + 0x9e3779b9U + (sprite << 6) + (sprite >> 2));
-            }
-        };
-        std::unordered_set<PrefetchKey, PrefetchHash> prefetched;
-        prefetched.reserve(instances.size() + room.layers.size());
-        auto prefetch_sprite = [&](int sprite, double frame, double speed) {
-            if (!assets.sprite_exists(sprite))
-                return;
-            const auto prefetch_frame = [&](double value) {
-                if (!std::isfinite(value))
-                    return;
-                const PrefetchKey key{sprite, regml::bit_cast<std::uint64_t>(value)};
-                if (prefetched.insert(key).second)
-                    assets.prefetch(sprite, value);
-            };
-            prefetch_frame(frame);
-            if (speed != 0)
-                prefetch_frame(frame + speed);
-        };
-        for (const auto &i : instances) {
-            if (!i->alive || number(i->vars.at("visible")) == 0)
-                continue;
-            prefetch_sprite(number(i->vars.at("sprite_index")), value_number(i->vars.at("image_index")),
-                            value_number(i->vars.at("image_speed")));
-        }
-        for (const auto &layer : room.layers) {
-            if (!layer.visible)
-                continue;
-            for (const auto &sprite : layer.sprites)
-                prefetch_sprite(sprite.sprite, sprite.frame, sprite.speed);
-            for (const auto &background : layer.backgrounds)
-                if (background.visible)
-                    prefetch_sprite(background.sprite, background.frame, background.speed);
-        }
-#endif
-    }
     void enter(int id) {
 #if REGML_WIIU
         wiiu_load_trace(std::string("enter.begin room=") + std::to_string(id));
@@ -3295,7 +3176,6 @@ struct GameSession::Impl {
         for (auto &i : snapshot)
             event(i, 7, 4);
         wiiu_load_trace("enter.end");
-        graphics_prefetch_pending = true;
         std::cout << "Entered room " << id << ": " << room.name << " (" << instances.size() << " instances)"
                   << std::endl;
     }
@@ -3307,11 +3187,6 @@ struct GameSession::Impl {
         if (code < 0)
             return std::monostate{};
         current_code = code;
-#if REGML_PS2
-        const auto active_code_name = package.code_name(static_cast<std::size_t>(code));
-        regml_ps2_active_code_name = active_code_name.data();
-        regml_ps2_active_code_name_length = static_cast<std::uint32_t>(active_code_name.size());
-#endif
 #if REGML_WII
         if (frame == 0 && depth < 4)
             report_wii_memory(package.code_name(static_cast<std::size_t>(code)));
@@ -3773,16 +3648,6 @@ struct GameSession::Impl {
             ~InstructionCountGuard() { total += executed; }
         } instruction_count_guard{instruction_count, executed_in_code};
         std::size_t last_instruction_pc = pc;
-#if REGML_PS2
-        const auto update_active_vm = [&](std::size_t active_pc, std::size_t active_instruction) {
-            if (active_instruction >= program.instructions.size())
-                return;
-            const auto &active = program.instructions[active_instruction];
-            regml_ps2_active_pc = static_cast<std::uint32_t>(active_pc);
-            regml_ps2_active_opcode = static_cast<std::uint32_t>(active.opcode());
-            regml_ps2_active_symbol = active.symbol_id;
-        };
-#endif
         try {
             while (pc < program.byte_length) {
                 last_instruction_pc = pc;
@@ -3792,16 +3657,6 @@ struct GameSession::Impl {
                 if ((event_budget & 63U) == 0 && event_budget > 20'000'000)
                     throw Error(ErrorKind::vm, "event instruction budget exhausted", program.origin + pc);
                 ++executed_in_code;
-#if REGML_PS2
-                if (frame == 0 && (instruction_count + executed_in_code) % 1000 == 0) {
-                    std::size_t map_entries = 0;
-                    for (const auto &[id, map] : maps) {
-                        (void)id;
-                        map_entries += map.size();
-                    }
-                    ps2_memory_trace(package.code_name(static_cast<std::size_t>(code)), pc, map_entries);
-                }
-#endif
                 const auto &ins = program.instructions[instruction_index];
                 const auto opcode = ins.opcode();
 #if REGML_WIIU
@@ -3819,10 +3674,6 @@ struct GameSession::Impl {
                         std::string("instruction-progress count=") + std::to_string(event_budget) +
                         " code=" + std::string(package.code_name(static_cast<std::size_t>(code))) +
                         " pc=" + std::to_string(pc) + " opcode=" + std::string(opcode_name(opcode)));
-#endif
-#if REGML_PS2
-                if ((executed_in_code & 63U) == 1U)
-                    update_active_vm(pc, instruction_index);
 #endif
                 current_stack_type =
                     opcode == Opcode::call || opcode == Opcode::call_v || opcode == Opcode::extended
@@ -4533,10 +4384,6 @@ struct GameSession::Impl {
                     for (std::size_t i = 0; i < count; ++i)
                         args.push_back(pop());
                     auto result = call(name, args, self, other, struct_self);
-#if REGML_PS2
-                    regml_ps2_active_code_name = active_code_name.data();
-                    regml_ps2_active_code_name_length = static_cast<std::uint32_t>(active_code_name.size());
-#endif
                     args.clear();
                     push(std::move(result));
                     break;
@@ -4579,10 +4426,6 @@ struct GameSession::Impl {
                         throw Error(ErrorKind::unsupported, "CALLV requires a function value",
                                     program.origin + pc);
                     }
-#if REGML_PS2
-                    regml_ps2_active_code_name = active_code_name.data();
-                    regml_ps2_active_code_name_length = static_cast<std::uint32_t>(active_code_name.size());
-#endif
                     args.clear();
                     push(std::move(result));
                     break;
@@ -4836,9 +4679,6 @@ struct GameSession::Impl {
             current_code = code;
             current_vm_address = program.origin + last_instruction_pc;
         } catch (const Error &e) {
-#if REGML_PS2
-            update_active_vm(last_instruction_pc, instruction_index);
-#endif
             if (!e.offset() ||
                 (*e.offset() >= program.origin && *e.offset() < program.origin + program.byte_length))
                 current_code = code;
@@ -4857,9 +4697,6 @@ struct GameSession::Impl {
                                   std::string(opcode_name(program.instructions[*instruction_index].opcode()));
                 error_text += "]";
             }
-#if REGML_PS2
-            ps2_error_trace(package.code_name(static_cast<std::size_t>(code)), pc, e.what());
-#endif
 #if REGML_WIIU
             wiiu_load_trace(std::string("vm-error code=") +
                             std::string(package.code_name(static_cast<std::size_t>(code))) +
@@ -4870,19 +4707,8 @@ struct GameSession::Impl {
                             std::string(package.code_name(static_cast<std::size_t>(code))),
                         e.offset().value_or(program.origin + pc));
         } catch (const std::bad_alloc &) {
-#if REGML_PS2
-            update_active_vm(last_instruction_pc, instruction_index);
-#endif
             current_code = code;
             current_vm_address = program.origin + pc;
-#if REGML_PS2
-            std::size_t map_entries = 0;
-            for (const auto &[id, map] : maps) {
-                (void)id;
-                map_entries += map.size();
-            }
-            ps2_memory_trace("bad_alloc", pc, map_entries);
-#endif
 #if REGML_WIIU
             wiiu_load_trace(std::string("vm-bad-alloc code=") +
                             std::string(package.code_name(static_cast<std::size_t>(code))) +
@@ -4892,9 +4718,6 @@ struct GameSession::Impl {
                         "out of memory in " + std::string(package.code_name(static_cast<std::size_t>(code))),
                         program.origin + pc);
         } catch (const std::out_of_range &e) {
-#if REGML_PS2
-            update_active_vm(last_instruction_pc, instruction_index);
-#endif
             current_code = code;
             current_vm_address = program.origin + pc;
 #if REGML_WIIU
@@ -6165,9 +5988,7 @@ struct GameSession::Impl {
             }
             if (name == "os_get_info") {
                 auto info = make_struct();
-#if REGML_PS4
-                info->variables["platform"] = std::string("PS4");
-#elif defined(_WIN32)
+#if defined(_WIN32)
                 info->variables["platform"] = std::string("Windows");
 #elif defined(__APPLE__)
                 info->variables["platform"] = std::string("macOS");
@@ -6176,11 +5997,7 @@ struct GameSession::Impl {
 #else
                 info->variables["platform"] = std::string("Unknown");
 #endif
-#if REGML_PS4
-                info->variables["device"] = std::string("PlayStation 4");
-#else
                 info->variables["device"] = std::string("Desktop");
-#endif
                 info->variables["version"] = std::string("reGML");
                 info->variables["language"] = std::string("en");
                 return info;
@@ -12483,9 +12300,7 @@ struct GameSession::Impl {
             if (name == "gamepad_get_description") {
                 if (!gamepad.connected || n(0) != 0)
                     return std::string();
-#if REGML_PS4
-                return std::string("PlayStation 4 controller");
-#elif REGML_WIIU
+#if REGML_WIIU
                 return std::string("Wii U GamePad");
 #else
                 return std::string("Xbox 360 Controller (XInput STANDARD GAMEPAD)");
@@ -13143,13 +12958,6 @@ struct GameSession::Impl {
             allocation_stage = "room entry";
             for (int transitions = 0; pending_room >= 0 && transitions < 16; ++transitions)
                 enter(pending_room);
-#if REGML_PS2
-            if (graphics_prefetch_pending) {
-                allocation_stage = "room graphics prefetch";
-                prefetch_room_graphics();
-                graphics_prefetch_pending = false;
-            }
-#endif
             frame_instances.assign(instances.begin(), instances.end());
             struct SnapshotGuard {
                 std::vector<InstancePtr> &instances;
@@ -14131,35 +13939,15 @@ struct GameSession::Impl {
             }
             ++frame;
             engine["current_time"] = static_cast<double>(frame) * 1000.0 / value_number(engine["room_speed"]);
-#if REGML_PS2
-            if (frame % 60 == 0) {
-                std::size_t map_entries = 0;
-                for (const auto &[id, map] : maps) {
-                    (void)id;
-                    map_entries += map.size();
-                }
-                ps2_memory_trace("frame", frame, map_entries);
-            }
-#endif
         } catch (const GameChangeRequested &) {
             return;
         } catch (const std::bad_alloc &) {
-#if REGML_PS2
-            std::size_t map_entries = 0;
-            for (const auto &[id, map] : maps) {
-                (void)id;
-                map_entries += map.size();
-            }
-            ps2_oom_trace(allocation_stage, frame, map_entries);
-            throw Error(ErrorKind::io, "out of memory");
-#else
 #if REGML_WII
             linked.release_programs();
             std::unordered_map<std::string, std::vector<std::uint8_t>>{}.swap(load_chunks);
             report_wii_memory(allocation_stage);
 #endif
             throw Error(ErrorKind::io, "out of memory during " + std::string(allocation_stage));
-#endif
         } catch (const std::exception &error) {
             throw Error(ErrorKind::vm,
                         "host error during " + std::string(allocation_stage) + ": " + error.what());
@@ -14204,9 +13992,7 @@ void GameSession::tick(const KeyboardState &h, const KeyboardState &p) {
 #endif
         std::unique_ptr<Impl> old;
         {
-#if !REGML_PS2
             std::lock_guard lock(audio_mutex_);
-#endif
             old = std::move(impl_);
         }
         old.reset();
@@ -14220,9 +14006,7 @@ void GameSession::tick(const KeyboardState &h, const KeyboardState &p) {
         (void)was_gpu;
 #endif
         {
-#if !REGML_PS2
             std::lock_guard lock(audio_mutex_);
-#endif
             impl_ = std::move(next);
         }
     }
@@ -14230,9 +14014,6 @@ void GameSession::tick(const KeyboardState &h, const KeyboardState &p) {
 void GameSession::profile_tick(bool enabled) noexcept {
     impl_->profile_tick_timing = enabled;
     impl_->canvas.profile_text(enabled);
-#if REGML_PS2
-    ps2_gpu_profile(enabled);
-#endif
 }
 GameSession::TickProfile GameSession::take_tick_profile() noexcept {
     TickProfile profile{impl_->last_logic_ms, impl_->last_draw_ms};
@@ -14262,14 +14043,6 @@ GameSession::TickProfile GameSession::take_tick_profile() noexcept {
     profile.slowest_draw_builtin = impl_->slowest_draw_builtin;
     profile.slowest_draw_builtin_details = impl_->slowest_draw_builtin_details;
     profile.text_ms = impl_->canvas.take_text_profile_ms();
-#if REGML_PS2
-    const auto gpu_profile = ps2_gpu_take_profile();
-    profile.image_ms = gpu_profile.image_ms;
-    profile.image_calls = gpu_profile.image_calls;
-    profile.image_quads = gpu_profile.image_quads;
-    profile.glyph_quads = gpu_profile.glyph_quads;
-    profile.texture_uploads = gpu_profile.texture_uploads;
-#endif
     return profile;
 }
 void GameSession::text_input(std::string_view text) {
@@ -14315,9 +14088,7 @@ std::size_t GameSession::vm_address() const {
     return impl_->current_vm_address;
 }
 void GameSession::mix_audio(std::span<float> output, double playback_rate) noexcept {
-#if !REGML_PS2
     std::lock_guard lock(audio_mutex_);
-#endif
     if (!impl_)
         return;
     impl_->audio.mix(output, playback_rate);

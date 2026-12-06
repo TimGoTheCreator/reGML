@@ -1,9 +1,6 @@
 #pragma once
 #include "canvas.hpp"
 #include "package.hpp"
-#if REGML_PS2
-#include "platform/ps2/gpu.hpp"
-#endif
 #include <array>
 #include <bitset>
 #include <cstdint>
@@ -264,13 +261,7 @@ class GameAssets {
     std::size_t dynamic_sprite_count_ = 0;
     std::size_t dynamic_sprite_bytes_ = 0;
     std::vector<std::size_t> backgrounds_;
-#if REGML_PS2 && REGML_LOW_MEMORY
-    static constexpr std::size_t page_cache_limit_ = 256ULL * 1024;
-    static constexpr std::size_t region_cache_limit_ = 256ULL * 1024;
-#elif REGML_PS2
-    static constexpr std::size_t page_cache_limit_ = 1ULL * 1024 * 1024;
-    static constexpr std::size_t region_cache_limit_ = 1ULL * 1024 * 1024;
-#elif REGML_WII
+#if REGML_WII
     static constexpr std::size_t page_cache_limit_ = 2ULL * 1024 * 1024;
     static constexpr std::size_t region_cache_limit_ = 512ULL * 1024;
 #elif REGML_WIIU
