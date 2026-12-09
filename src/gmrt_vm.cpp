@@ -16,7 +16,7 @@ class GmrtInterpreter {
             throw Error(ErrorKind::usage, "GMIR function index is out of range");
         if (!context.globals)
             context.globals = make_struct();
-        if (std::holds_alternative<std::monostate>(context.scope))
+        if (value_holds<std::monostate>(context.scope))
             context.scope = context.self;
         GmrtVmResult result;
         result.returned = run_function(module_index, function_index, context.arguments, context.self,
@@ -31,11 +31,11 @@ class GmrtInterpreter {
     }
 
     static double number(const Value &value, const GmrtInstruction &instruction) {
-        if (const auto *integer = std::get_if<std::int32_t>(&value))
+        if (const auto integer = value_get_if<std::int32_t>(&value))
             return static_cast<double>(*integer);
-        if (const auto *real = std::get_if<double>(&value))
+        if (const auto real = value_get_if<double>(&value))
             return *real;
-        if (const auto *boolean = std::get_if<bool>(&value))
+        if (const auto boolean = value_get_if<bool>(&value))
             return *boolean ? 1.0 : 0.0;
         unsupported(instruction, "GMIR numeric operation received a non-numeric value");
     }
@@ -49,15 +49,15 @@ class GmrtInterpreter {
     }
 
     static bool truthy(const Value &value) {
-        if (const auto *boolean = std::get_if<bool>(&value))
+        if (const auto boolean = value_get_if<bool>(&value))
             return *boolean;
-        if (const auto *integer = std::get_if<std::int32_t>(&value))
+        if (const auto integer = value_get_if<std::int32_t>(&value))
             return *integer != 0;
-        if (const auto *real = std::get_if<double>(&value))
+        if (const auto real = value_get_if<double>(&value))
             return *real != 0.0;
         if (value_is_string(value))
             return !value_string_view(value).empty();
-        if (std::holds_alternative<std::monostate>(value))
+        if (value_holds<std::monostate>(value))
             return false;
         return true;
     }
@@ -70,27 +70,27 @@ class GmrtInterpreter {
     }
 
     static bool equal(const Value &left, const Value &right) {
-        if ((std::holds_alternative<std::int32_t>(left) || std::holds_alternative<double>(left) ||
-             std::holds_alternative<bool>(left)) &&
-            (std::holds_alternative<std::int32_t>(right) || std::holds_alternative<double>(right) ||
-             std::holds_alternative<bool>(right)))
-            return std::get<double>(numeric_result(number_for_compare(left), false)) ==
-                   std::get<double>(numeric_result(number_for_compare(right), false));
+        if ((value_holds<std::int32_t>(left) || value_holds<double>(left) ||
+             value_holds<bool>(left)) &&
+            (value_holds<std::int32_t>(right) || value_holds<double>(right) ||
+             value_holds<bool>(right)))
+            return value_get<double>(numeric_result(number_for_compare(left), false)) ==
+                   value_get<double>(numeric_result(number_for_compare(right), false));
         if (value_is_string(left) && value_is_string(right))
             return value_string_view(left) == value_string_view(right);
         if (left.index() != right.index())
             return false;
-        if (std::holds_alternative<std::monostate>(left))
+        if (value_holds<std::monostate>(left))
             return true;
         return false;
     }
 
     static double number_for_compare(const Value &value) {
-        if (const auto *integer = std::get_if<std::int32_t>(&value))
+        if (const auto integer = value_get_if<std::int32_t>(&value))
             return static_cast<double>(*integer);
-        if (const auto *real = std::get_if<double>(&value))
+        if (const auto real = value_get_if<double>(&value))
             return *real;
-        return std::get<bool>(value) ? 1.0 : 0.0;
+        return value_get<bool>(value) ? 1.0 : 0.0;
     }
 
     static bool less(const Value &left, const Value &right, const GmrtInstruction &instruction) {
@@ -166,7 +166,7 @@ class GmrtInterpreter {
         if (name == "array_length" || name == "array_length_1d") {
             if (arguments.size() != 1)
                 unsupported(instruction, "array_length expects one array argument");
-            const auto *array = std::get_if<ArrayPtr>(&arguments.front());
+            const auto array = value_get_if<ArrayPtr>(&arguments.front());
             if (!array || !*array)
                 return 0;
             std::int32_t length = 0;
@@ -243,7 +243,7 @@ class GmrtInterpreter {
                     if (entry.kind != GmrtConstantKind::symbol && entry.kind != GmrtConstantKind::string)
                         throw Error(ErrorKind::malformed, "GMIR property operand does not refer to a symbol",
                                     instruction.binary_offset);
-                    return std::get<std::string>(entry.value);
+                    return value_get<std::string>(entry.value);
                 };
                 auto jump = [&](std::size_t target) {
                     if (target >= function.blocks.size())
@@ -255,12 +255,12 @@ class GmrtInterpreter {
                 auto get_property = [&](const Value &object, std::string_view name) -> Value {
                     if (context.get_property)
                         return context.get_property(object, name);
-                    if (const auto *structure = std::get_if<StructPtr>(&object); structure && *structure) {
+                    if (const auto structure = value_get_if<StructPtr>(&object); structure && *structure) {
                         const auto found = (*structure)->variables.find(name);
                         return found == (*structure)->variables.end() ? Value(std::monostate{})
                                                                       : found->second;
                     }
-                    if (const auto *callable = std::get_if<CallablePtr>(&object);
+                    if (const auto callable = value_get_if<CallablePtr>(&object);
                         callable && *callable && (*callable)->properties) {
                         const auto found = (*callable)->properties->variables.find(name);
                         return found == (*callable)->properties->variables.end() ? Value(std::monostate{})
@@ -274,11 +274,11 @@ class GmrtInterpreter {
                         context.set_property(object, name, value);
                         return;
                     }
-                    if (const auto *structure = std::get_if<StructPtr>(&object); structure && *structure) {
+                    if (const auto structure = value_get_if<StructPtr>(&object); structure && *structure) {
                         (*structure)->variables[name] = value;
                         return;
                     }
-                    if (const auto *callable = std::get_if<CallablePtr>(&object); callable && *callable) {
+                    if (const auto callable = value_get_if<CallablePtr>(&object); callable && *callable) {
                         if (!(*callable)->properties)
                             (*callable)->properties = make_struct();
                         (*callable)->properties->variables[name] = value;
@@ -309,8 +309,8 @@ class GmrtInterpreter {
                     }
                     const auto lhs = number(left, instruction);
                     const auto rhs = number(right, instruction);
-                    const bool preserve_integer = std::holds_alternative<std::int32_t>(left) &&
-                                                  std::holds_alternative<std::int32_t>(right);
+                    const bool preserve_integer = value_holds<std::int32_t>(left) &&
+                                                  value_holds<std::int32_t>(right);
                     Value value;
                     switch (instruction.opcode) {
                     case 0:
@@ -371,7 +371,7 @@ class GmrtInterpreter {
                     const auto source = reg(1);
                     if (instruction.opcode == 8)
                         reg(0) = numeric_result(-number(source, instruction),
-                                                std::holds_alternative<std::int32_t>(source));
+                                                value_holds<std::int32_t>(source));
                     else if (instruction.opcode == 9)
                         reg(0) = number(source, instruction);
                     else
@@ -411,7 +411,7 @@ class GmrtInterpreter {
                     require_args(2);
                     const auto &entry = constant(1);
                     if (entry.kind == GmrtConstantKind::immutable_global && context.resolve_global)
-                        reg(0) = context.resolve_global(std::get<std::string>(entry.value));
+                        reg(0) = context.resolve_global(value_get<std::string>(entry.value));
                     else
                         reg(0) = gmrt_constant_value(entry);
                     break;
@@ -436,10 +436,10 @@ class GmrtInterpreter {
                             target.kind != GmrtConstantKind::symbol)
                             throw Error(ErrorKind::malformed, "GMIR static call target is not a function",
                                         instruction.binary_offset);
-                        name = std::get<std::string>(target.value);
+                        name = value_get<std::string>(target.value);
                     } else {
                         dynamic_callee = reg(1);
-                        if (const auto *text = std::get_if<std::string>(&dynamic_callee))
+                        if (const auto *text = value_get_if<std::string>(&dynamic_callee))
                             name = *text;
                     }
                     const auto flags = a.size() > 2 ? a[2] : 0;
@@ -453,7 +453,7 @@ class GmrtInterpreter {
                         call_arguments.push_back(registers[a[i]]);
                     }
                     if (instruction.opcode == 22) {
-                        if (const auto *callable = std::get_if<CallablePtr>(&dynamic_callee);
+                        if (const auto callable = value_get_if<CallablePtr>(&dynamic_callee);
                             callable && *callable && (*callable)->invoke)
                             registers[destination] = (*callable)->invoke(call_arguments, std::nullopt);
                         else if (!name.empty())
@@ -526,7 +526,7 @@ class GmrtInterpreter {
                     break;
                 case 41: { // IGETG
                     require_args(4);
-                    const auto *array = std::get_if<ArrayPtr>(&reg(2));
+                    const auto array = value_get_if<ArrayPtr>(&reg(2));
                     if (!array || !*array)
                         unsupported(instruction, "GMIR indexed read needs an array value");
                     const auto index = integer(reg(3), instruction);
@@ -536,7 +536,7 @@ class GmrtInterpreter {
                 }
                 case 42: { // ISETG
                     require_args(4);
-                    auto *array = std::get_if<ArrayPtr>(&reg(2));
+                    auto array = value_get_if<ArrayPtr>(&reg(2));
                     if (!array || !*array)
                         unsupported(instruction, "GMIR indexed write needs an array value");
                     (*array)->elements[integer(reg(3), instruction)] = reg(0);
@@ -548,7 +548,7 @@ class GmrtInterpreter {
                 case 45: { // PARRAY
                     require_args(3);
                     auto array = get_property(reg(1), property_name(2));
-                    if (!std::holds_alternative<ArrayPtr>(array) || !std::get<ArrayPtr>(array)) {
+                    if (!value_holds<ArrayPtr>(array) || !value_get<ArrayPtr>(array)) {
                         array = ArrayPtr(new ArrayValue());
                         set_property(reg(1), property_name(2), array);
                     }
@@ -557,12 +557,12 @@ class GmrtInterpreter {
                 }
                 case 46: { // IARRAY
                     require_args(4);
-                    auto *array = std::get_if<ArrayPtr>(&reg(2));
+                    auto array = value_get_if<ArrayPtr>(&reg(2));
                     if (!array || !*array)
                         unsupported(instruction, "GMIR nested array access needs an array value");
                     const auto index = integer(reg(3), instruction);
                     auto &element = (*array)->elements[index];
-                    if (!std::holds_alternative<ArrayPtr>(element) || !std::get<ArrayPtr>(element))
+                    if (!value_holds<ArrayPtr>(element) || !value_get<ArrayPtr>(element))
                         element = ArrayPtr(new ArrayValue());
                     reg(0) = element;
                     break;

@@ -11,6 +11,8 @@ struct PackageSymbol {
     std::string_view name;
     std::int32_t instance_type = 0, variable_id = 0;
     std::uint32_t occurrences = 0, first_address = 0;
+    bool read_side_effect = false;
+    bool write_side_effect = false;
 };
 struct LinkedPackage {
     struct ReferenceBinding {

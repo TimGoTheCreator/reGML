@@ -125,7 +125,7 @@ regml::VmResult run(const Bytes &bytes, regml::VmOptions options = {}) {
 }
 std::int32_t integer_result(const regml::VmResult &result) {
     check(result.returned.has_value(), "missing return value");
-    return std::get<std::int32_t>(*result.returned);
+    return regml::value_get<std::int32_t>(*result.returned);
 }
 } // namespace
 int main(int argc, char **argv) {
@@ -342,7 +342,7 @@ int main(int argc, char **argv) {
              u32(code, 0x15000300);
              u32(code, 0x9c040000);
              const auto result = regml::execute_numeric(regml::decode(regml::BinaryView(code), 16));
-             check(std::get<bool>(*result.returned), "bytecode comparison uses epsilon");
+             check(regml::value_get<bool>(*result.returned), "bytecode comparison uses epsilon");
          }},
         {"array values retain nested data across copies and moves",
          [] {
@@ -359,16 +359,17 @@ int main(int argc, char **argv) {
              regml::Value copied = original;
              regml::Value moved = std::move(copied);
              original = std::monostate{};
-             auto &parent = std::get<regml::ArrayPtr>(moved);
-             auto &child = std::get<regml::ArrayPtr>(parent->elements.at(32000));
+             auto parent = regml::value_get<regml::ArrayPtr>(moved);
+             auto child = regml::value_get<regml::ArrayPtr>(parent->elements.at(32000));
              check(regml::value_text(child->elements.at(0)) == "retained",
                    "nested array survives owner release");
              regml::ArrayPtr detached(new regml::ArrayValue(*parent));
              detached->elements[32000] = std::int32_t{9};
              check(regml::value_text(child->elements.at(0)) == "retained", "detached copy preserves source");
              check(detached->row_lengths.at(1) == 1, "detached copy retains sparse row lengths");
-             check(parent.use_count() == 1 && detached.use_count() == 1, "clones have independent ownership");
+             check(parent.use_count() == 2 && detached.use_count() == 1, "clones have independent ownership");
              moved = std::monostate{};
+             check(parent.use_count() == 1, "parent drops to sole owner after moved cleared");
              check(regml::value_number(detached->elements.at(32000)) == 9, "clone survives source release");
          }},
         {"package variable chains and corruption",
@@ -679,7 +680,7 @@ int main(int argc, char **argv) {
                                    {0xc0010000, 0x3fc00000, 0xc0010000, 0x3e800000, 0x0c110000, 0x9c010000})),
                                17);
              const auto float_result = regml::execute_numeric(float_program);
-             check(float_result.returned && std::get<double>(*float_result.returned) == 1.75,
+             check(float_result.returned && regml::value_get<double>(*float_result.returned) == 1.75,
                    "numeric VM executes bytecode 17 float32 arithmetic");
              auto f = fixture(17);
              patch(f.bytes, f.gen + 44, 2);
@@ -763,7 +764,7 @@ int main(int argc, char **argv) {
                    "subtraction order");
              const auto real =
                  run(words({0xc0000000, 0, 0x40240000, 0xc0000000, 0, 0x40000000, 0x09000000, 0x9c000000}));
-             check(std::get<double>(*real.returned) == 5.0, "real division order");
+             check(regml::value_get<double>(*real.returned) == 5.0, "real division order");
          }},
         {"backward loop and conditional branch",
          [] {
@@ -799,9 +800,9 @@ int main(int argc, char **argv) {
         {"conversion, discard and boolean return",
          [] {
              const auto real = run(words({0x840f0007, 0x07020000, 0x9c000000}));
-             check(std::get<double>(*real.returned) == 7.0, "int32 to double");
+             check(regml::value_get<double>(*real.returned) == 7.0, "int32 to double");
              const auto boolean = run(words({0x840f0002, 0x840f0003, 0x15220100, 0x9c040000}));
-             check(std::get<bool>(*boolean.returned), "less-than comparison");
+             check(regml::value_get<bool>(*boolean.returned), "less-than comparison");
              check(integer_result(run(words({0x840f0001, 0x9e020000, 0x840f0009, 0x9c020000}))) == 9,
                    "discard");
              const auto taken = run(words({0x840f0001, 0xb7000002, 0x840f0009, 0x840f0004, 0x9c020000}));
@@ -836,7 +837,7 @@ int main(int argc, char **argv) {
              regml::VariableStore state;
              context.self = &state;
              check(integer_result(regml::execute(program, context)) == 13 &&
-                       std::get<std::int32_t>(state.at("value")) == 13,
+                       regml::value_get<std::int32_t>(state.at("value")) == 13,
                    "persistent self storage");
              context.self = nullptr;
              error_is(regml::ErrorKind::vm, [&] { (void)regml::execute(program, context); }, 4);
@@ -851,8 +852,8 @@ int main(int argc, char **argv) {
              second[std::string("shared_variable_key")] = std::int32_t{2};
              check(first.begin()->first.data() == second.begin()->first.data(),
                    "matching variable names should use the same interned storage");
-             check(std::get<std::int32_t>(first.at("shared_variable_key")) == 1 &&
-                       std::get<std::int32_t>(second.at("shared_variable_key")) == 2,
+             check(regml::value_get<std::int32_t>(first.at("shared_variable_key")) == 1 &&
+                       regml::value_get<std::int32_t>(second.at("shared_variable_key")) == 2,
                    "interning must not merge values between stores");
          }},
         {"intrusive instance pointers retain and release without a control block",
@@ -891,7 +892,7 @@ int main(int argc, char **argv) {
              context.call_builtin = [](std::string_view name,
                                        std::span<const regml::Value> args) -> regml::Value {
                  check(name == "subtract" && args.size() == 2, "call binding/arity");
-                 return std::get<std::int32_t>(args[0]) - std::get<std::int32_t>(args[1]);
+                 return regml::value_get<std::int32_t>(args[0]) - regml::value_get<std::int32_t>(args[1]);
              };
              check(integer_result(regml::execute(program, context)) == -5, "first argument popped first");
              context.call_builtin = [](std::string_view, std::span<const regml::Value>) -> regml::Value {
@@ -908,12 +909,12 @@ int main(int argc, char **argv) {
              bindings.strings.emplace(1, "world");
              regml::ExecutionContext context;
              context.bindings = &bindings;
-             check(std::get<std::string>(*regml::execute(program, context).returned) == "hello world",
+             check(regml::value_get<std::string>(*regml::execute(program, context).returned) == "hello world",
                    "dynamic strings");
              check(regml::value_text(std::monostate{}) == "undefined", "undefined return display");
              const auto number =
                  run(words({0x840f0002, 0x07520000, 0xc0000000, 0, 0x3ff80000, 0x0c550000, 0x9c050000}));
-             check(std::get<double>(*number.returned) == 3.5, "dynamic numeric operands");
+             check(regml::value_get<double>(*number.returned) == 3.5, "dynamic numeric operands");
          }},
         {"framebuffer clipping, alpha and glyph pixels",
          [] {

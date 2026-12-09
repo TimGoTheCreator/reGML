@@ -51,11 +51,22 @@ bool s_hw_initialized = false;
 bool s_in_frame = false;
 int s_viewport_w = render_width;
 int s_viewport_h = render_height;
+float s_viewport_wf = static_cast<float>(render_width);
+float s_viewport_hf = static_cast<float>(render_height);
 bool s_blend_enabled = true;
 bool s_alpha_test_enabled = false;
 float s_alpha_test_ref = 0.0f;
 std::uint32_t s_poly_id = 1;
 v16 s_current_depth = kMinDepthV16;
+
+bool s_tint_cache_valid = false;
+unsigned s_last_tint = 0;
+double s_last_opacity = -1.0;
+Color4 s_last_color4{};
+std::uint32_t s_last_color_key = 0;
+std::uint32_t s_last_alpha5 = 0;
+std::uint32_t s_last_poly_fmt = 0;
+bool s_last_visible = false;
 
 std::size_t s_frame_seq = 1;
 std::size_t s_current_frame = 0;
@@ -81,10 +92,13 @@ std::vector<int> s_prev_delete_textures;
     return static_cast<v16>(std::clamp(v, -32768L, 32767L));
 }
 
-[[nodiscard]] inline t16 to_t16(float texel) noexcept {
-    const float scaled = texel * 16.0f;
+[[nodiscard]] inline t16 to_t16_prescaled(float scaled) noexcept {
     const long v = static_cast<long>(scaled >= 0.0f ? scaled + 0.5f : scaled - 0.5f);
     return static_cast<t16>(std::clamp(v, -32768L, 32767L));
+}
+
+[[nodiscard]] inline t16 to_t16(float texel) noexcept {
+    return to_t16_prescaled(texel * 16.0f);
 }
 
 [[nodiscard]] v16 next_depth() noexcept {
@@ -192,16 +206,14 @@ void apply_matrices() noexcept {
     glLoadIdentity();
 }
 
-void ensure_hw_initialized() noexcept {
-    if (s_hw_initialized) {
-        return;
-    }
+void init_hw_slow() noexcept {
     lcdMainOnTop();
     videoSetMode(MODE_0_3D);
 
     vramSetBankA(VRAM_A_TEXTURE);
     vramSetBankB(VRAM_B_TEXTURE);
     vramSetBankD(VRAM_D_TEXTURE);
+    vramSetBankE(VRAM_E_TEX_PALETTE);
 
     glInit();
     glLockVRAMBank(VRAM_C);
@@ -216,6 +228,12 @@ void ensure_hw_initialized() noexcept {
     swiWaitForVBlank();
 
     s_hw_initialized = true;
+}
+
+inline void ensure_hw_initialized() noexcept {
+    if (!s_hw_initialized) [[unlikely]] {
+        init_hw_slow();
+    }
 }
 
 void flush_pending_deletes() noexcept {
@@ -422,26 +440,30 @@ void draw_textured_quad_internal(int gl_id,
                                  double angle,
                                  unsigned tint,
                                  double opacity) noexcept {
-    if (dw == 0.0 || dh == 0.0 || gl_id <= 0) {
+    if (gl_id <= 0 || dw == 0.0 || dh == 0.0) {
         return;
     }
     float fx = static_cast<float>(x);
     float fy = static_cast<float>(y);
-    float fdw = static_cast<float>(dw);
-    float fdh = static_cast<float>(dh);
-    const float fvw = static_cast<float>(s_viewport_w);
-    const float fvh = static_cast<float>(s_viewport_h);
+    const float fdw = static_cast<float>(dw);
+    const float fdh = static_cast<float>(dh);
+    float fx2 = 0.0f;
+    float fy2 = 0.0f;
     if (angle == 0.0) {
-        const float min_x = std::min(fx, fx + fdw);
-        const float max_x = std::max(fx, fx + fdw);
-        const float min_y = std::min(fy, fy + fdh);
-        const float max_y = std::max(fy, fy + fdh);
+        fx2 = fx + fdw;
+        fy2 = fy + fdh;
+        const float fvw = s_viewport_wf;
+        const float fvh = s_viewport_hf;
+        const float min_x = (fdw >= 0.0f) ? fx : fx2;
+        const float max_x = (fdw >= 0.0f) ? fx2 : fx;
+        const float min_y = (fdh >= 0.0f) ? fy : fy2;
+        const float max_y = (fdh >= 0.0f) ? fy2 : fy;
         if (max_x <= 0.0f || min_x >= fvw || max_y <= 0.0f || min_y >= fvh) {
             return;
         }
         if (min_x < -1023.0f || max_x > 1023.0f) {
             const float cx0 = std::clamp(fx, 0.0f, fvw);
-            const float cx1 = std::clamp(fx + fdw, 0.0f, fvw);
+            const float cx1 = std::clamp(fx2, 0.0f, fvw);
             if (cx0 == cx1) {
                 return;
             }
@@ -452,11 +474,11 @@ void draw_textured_quad_internal(int gl_id,
             u0 = nu0;
             u1 = nu1;
             fx = cx0;
-            fdw = cx1 - cx0;
+            fx2 = cx1;
         }
         if (min_y < -1023.0f || max_y > 1023.0f) {
             const float cy0 = std::clamp(fy, 0.0f, fvh);
-            const float cy1 = std::clamp(fy + fdh, 0.0f, fvh);
+            const float cy1 = std::clamp(fy2, 0.0f, fvh);
             if (cy0 == cy1) {
                 return;
             }
@@ -467,15 +489,42 @@ void draw_textured_quad_internal(int gl_id,
             v0 = nv0;
             v1 = nv1;
             fy = cy0;
-            fdh = cy1 - cy0;
+            fy2 = cy1;
         }
     }
     ensure_hw_initialized();
-    const Color4 c = unpack_tint_opacity(tint, opacity);
+    Color4 c;
+    std::uint32_t color_key = 0;
+    std::uint32_t fmt = 0;
     bool visible = false;
-    const std::uint32_t fmt = make_poly_fmt(c.a, visible);
-    if (!visible) {
-        return;
+    if (s_tint_cache_valid && s_last_tint == tint && s_last_opacity == opacity) {
+        if (!s_last_visible) {
+            return;
+        }
+        c = s_last_color4;
+        color_key = s_last_color_key;
+        if (s_blend_enabled && s_last_alpha5 < 31u) {
+            const std::uint32_t id = s_poly_id;
+            s_poly_id = (s_poly_id >= 62u) ? 1u : (s_poly_id + 1u);
+            fmt = POLY_ALPHA(s_last_alpha5) | POLY_CULL_NONE | POLY_ID(id);
+        } else {
+            fmt = s_last_poly_fmt;
+        }
+    } else {
+        c = unpack_tint_opacity(tint, opacity);
+        color_key = (static_cast<std::uint32_t>(c.r) << 16) | (static_cast<std::uint32_t>(c.g) << 8) | c.b;
+        fmt = make_poly_fmt(c.a, visible);
+        s_tint_cache_valid = true;
+        s_last_tint = tint;
+        s_last_opacity = opacity;
+        s_last_color4 = c;
+        s_last_color_key = color_key;
+        s_last_alpha5 = (static_cast<std::uint32_t>(c.a) * 31u + 127u) / 255u;
+        s_last_poly_fmt = fmt;
+        s_last_visible = visible;
+        if (!visible) {
+            return;
+        }
     }
 
     if (s_bound_gl_id != gl_id) {
@@ -486,25 +535,33 @@ void draw_textured_quad_internal(int gl_id,
         s_bound_poly_fmt = fmt;
         glPolyFmt(fmt);
     }
-    const std::uint32_t color_key =
-        (static_cast<std::uint32_t>(c.r) << 16) | (static_cast<std::uint32_t>(c.g) << 8) | c.b;
     if (s_bound_color != color_key) {
         s_bound_color = color_key;
         glColor3b(c.r, c.g, c.b);
     }
 
-    const t16 s0 = to_t16(u0 * static_cast<float>(used_w));
-    const t16 t0 = to_t16(v0 * static_cast<float>(used_h));
-    const t16 s1 = to_t16(u1 * static_cast<float>(used_w));
-    const t16 t1 = to_t16(v1 * static_cast<float>(used_h));
+    t16 s0, t0, s1, t1;
+    if (u0 == 0.0f && v0 == 0.0f && u1 == 1.0f && v1 == 1.0f) {
+        s0 = 0;
+        t0 = 0;
+        s1 = static_cast<t16>(std::clamp(used_w << 4, -32768, 32767));
+        t1 = static_cast<t16>(std::clamp(used_h << 4, -32768, 32767));
+    } else {
+        const float scale_w = static_cast<float>(used_w << 4);
+        const float scale_h = static_cast<float>(used_h << 4);
+        s0 = to_t16_prescaled(u0 * scale_w);
+        t0 = to_t16_prescaled(v0 * scale_h);
+        s1 = to_t16_prescaled(u1 * scale_w);
+        t1 = to_t16_prescaled(v1 * scale_h);
+    }
     const v16 z = next_depth();
 
     glBegin(GL_QUAD);
     if (angle == 0.0) {
         const v16 vx0 = to_v16(fx);
         const v16 vy0 = to_v16(fy);
-        const v16 vx1 = to_v16(fx + fdw);
-        const v16 vy1 = to_v16(fy + fdh);
+        const v16 vx1 = to_v16(fx2);
+        const v16 vy1 = to_v16(fy2);
         glTexCoord2t16(s0, t0);
         glVertex3v16(vx0, vy0, z);
         glTexCoord2t16(s1, t0);
@@ -598,8 +655,8 @@ void dsi_gpu_box(double x, double y, double width, double height, std::uint32_t 
     const float fy = static_cast<float>(y);
     const float fw = static_cast<float>(width);
     const float fh = static_cast<float>(height);
-    const float fvw = static_cast<float>(s_viewport_w);
-    const float fvh = static_cast<float>(s_viewport_h);
+    const float fvw = s_viewport_wf;
+    const float fvh = s_viewport_hf;
     const float cx0 = std::clamp(fx, 0.0f, fvw);
     const float cy0 = std::clamp(fy, 0.0f, fvh);
     const float cx1 = std::clamp(fx + fw, 0.0f, fvw);
@@ -924,6 +981,94 @@ void dsi_gpu_preload_rgb5a1(std::span<const std::uint16_t> pixels,
     s_tex_vram_bytes += tex_bytes;
 }
 
+void dsi_gpu_preload_font_rgb5a1(std::span<const std::uint16_t> pixels,
+                                   int width,
+                                   int height,
+                                   std::uint64_t key) {
+    if (key == 0 || width <= 0 || height <= 0 ||
+        pixels.size() < static_cast<std::size_t>(width) * static_cast<std::size_t>(height) ||
+        dsi_gpu_has_cached_image(key)) {
+        return;
+    }
+    ensure_hw_initialized();
+
+    const int tex_w = next_pow2_clamped(width, 8, 512);
+    const int tex_h = next_pow2_clamped(height, 8, 512);
+    const std::size_t tex_bytes = (static_cast<std::size_t>(tex_w) * static_cast<std::size_t>(tex_h)) / 2u;
+    if (width > tex_w || height > tex_h || tex_bytes > kMaxSingleTexBytes) {
+        dsi_gpu_preload_rgb5a1(pixels, width, height, key);
+        return;
+    }
+
+    int gl_id = 0;
+    glGenTextures(1, &gl_id);
+    if (gl_id <= 0) {
+        dsi_gpu_preload_rgb5a1(pixels, width, height, key);
+        return;
+    }
+    glBindTexture(0, gl_id);
+    s_bound_gl_id = gl_id;
+
+    while (!s_tex_lru.empty() &&
+           (s_tex_cache.size() >= kMaxCachedTextures || s_tex_vram_bytes + tex_bytes > kMaxTexVramBytes)) {
+        if (!evict_one_stale_lru()) {
+            evict_one_lru();
+        }
+    }
+
+    static std::vector<std::uint8_t> rgb16_buf;
+    rgb16_buf.assign(tex_bytes, 0u);
+    const std::size_t row_bytes = static_cast<std::size_t>(tex_w) / 2u;
+    for (int y = 0; y < height; ++y) {
+        const std::uint16_t *src_row =
+            pixels.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width);
+        std::uint8_t *dst_row = rgb16_buf.data() + static_cast<std::size_t>(y) * row_bytes;
+        for (int x = 0; x < width; ++x) {
+            const std::uint16_t p = src_row[x];
+            if ((p & 0x8000u) == 0u) {
+                continue;
+            }
+            const int r = p & 31;
+            const int g = (p >> 5) & 31;
+            const int b = (p >> 10) & 31;
+            const int lum = (r + g + g + b) >> 2;
+            const std::uint8_t pal_idx = static_cast<std::uint8_t>(1 + (lum * 14 + 15) / 31);
+            dst_row[x >> 1] |= static_cast<std::uint8_t>((x & 1) ? (pal_idx << 4) : pal_idx);
+        }
+    }
+
+    static std::uint16_t kFontPal16[16] = {
+        RGB15(0, 0, 0),   RGB15(0, 0, 0),   RGB15(2, 2, 2),   RGB15(4, 4, 4),
+        RGB15(7, 7, 7),   RGB15(9, 9, 9),   RGB15(11, 11, 11), RGB15(13, 13, 13),
+        RGB15(15, 15, 15), RGB15(18, 18, 18), RGB15(20, 20, 20), RGB15(22, 22, 22),
+        RGB15(24, 24, 24), RGB15(27, 27, 27), RGB15(29, 29, 29), RGB15(31, 31, 31),
+    };
+    const int size_x = to_ds_tex_size_enum(tex_w);
+    const int size_y = to_ds_tex_size_enum(tex_h);
+    DC_FlushRange(rgb16_buf.data(), tex_bytes);
+    int ok = glTexImage2D(0, 0, GL_RGB16, size_x, size_y, 0, TEXGEN_OFF | GL_TEXTURE_COLOR0_TRANSPARENT,
+                          rgb16_buf.data());
+    while (ok == 0 && !s_tex_lru.empty()) {
+        if (!evict_one_stale_lru()) {
+            evict_one_lru(true);
+        }
+        ok = glTexImage2D(0, 0, GL_RGB16, size_x, size_y, 0, TEXGEN_OFF | GL_TEXTURE_COLOR0_TRANSPARENT,
+                          rgb16_buf.data());
+    }
+    if (ok == 0) {
+        glDeleteTextures(1, &gl_id);
+        dsi_gpu_preload_rgb5a1(pixels, width, height, key);
+        return;
+    }
+    DC_FlushRange(kFontPal16, sizeof(kFontPal16));
+    glColorTableEXT(0, 0, 16, 0, 0, kFontPal16);
+
+    s_tex_lru.push_front(key);
+    s_tex_cache.emplace(
+        key, CachedTexture{gl_id, tex_w, tex_h, width, height, width, height, tex_bytes, s_frame_seq, s_tex_lru.begin()});
+    s_tex_vram_bytes += tex_bytes;
+}
+
 bool dsi_gpu_cached_image(int width,
                           int height,
                           double x,
@@ -1007,6 +1152,8 @@ void dsi_gpu_image(std::span<const std::uint32_t> pixels,
 void dsi_gpu_set_viewport(int width, int height) {
     s_viewport_w = std::max(1, width);
     s_viewport_h = std::max(1, height);
+    s_viewport_wf = static_cast<float>(s_viewport_w);
+    s_viewport_hf = static_cast<float>(s_viewport_h);
     if (s_hw_initialized) {
         glViewport(0, 0, 255, 191);
         apply_matrices();
@@ -1015,6 +1162,7 @@ void dsi_gpu_set_viewport(int width, int height) {
 
 void dsi_gpu_set_blend_enable(bool enabled) {
     s_blend_enabled = enabled;
+    s_tint_cache_valid = false;
     if (s_hw_initialized) {
         if (enabled) {
             glEnable(GL_BLEND);

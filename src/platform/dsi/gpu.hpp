@@ -51,6 +51,10 @@ void dsi_gpu_preload_rgb5a1(std::span<const std::uint16_t> pixels,
                               int width,
                               int height,
                               std::uint64_t key);
+void dsi_gpu_preload_font_rgb5a1(std::span<const std::uint16_t> pixels,
+                                   int width,
+                                   int height,
+                                   std::uint64_t key);
 void dsi_gpu_invalidate_cached_image(std::uint64_t key);
 
 std::uint32_t dsi_gpu_pixel(int x, int y);

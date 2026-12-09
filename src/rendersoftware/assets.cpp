@@ -2041,8 +2041,10 @@ void GameAssets::draw_tile(Canvas &canvas,
     const int cut_h = r.th > 0 ? std::max(1, (bottom - top) * r.h / r.th) : (bottom - top);
     Region cut{cut_x, cut_y, cut_w, cut_h, 0, 0, right - left, bottom - top, r.page};
     cut.alpha_mode = r.alpha_mode;
+#if !REGML_DSI
     const auto draw_x = x + (left - source_x) * sx;
     const auto draw_y = y + (top - source_y) * sy;
+#endif
     constexpr std::uint32_t mirror_mask = 1U << 28;
     constexpr std::uint32_t flip_mask = 1U << 29;
     constexpr std::uint32_t rotate_mask = 1U << 30;
@@ -2052,6 +2054,26 @@ void GameAssets::draw_tile(Canvas &canvas,
         static_cast<std::size_t>(r.page) < pages_.size()) {
         if ((color >> 24) == 0 || sx == 0 || sy == 0)
             return;
+#if REGML_DSI
+        const float f_scale = static_cast<float>(canvas.render_scale());
+        const float f_vsx = static_cast<float>(view_sx_);
+        const float f_vsy = static_cast<float>(view_sy_);
+        const float f_sx = static_cast<float>(sx);
+        const float f_sy = static_cast<float>(sy);
+        const float f_draw_x = static_cast<float>(x) + static_cast<float>(left - source_x) * f_sx;
+        const float f_draw_y = static_cast<float>(y) + static_cast<float>(top - source_y) * f_sy;
+        const float dest_x = ((f_draw_x - static_cast<float>(view_x_)) * f_vsx + static_cast<float>(port_x_)) * f_scale;
+        const float dest_y = ((f_draw_y - static_cast<float>(view_y_)) * f_vsy + static_cast<float>(port_y_)) * f_scale;
+        const float dest_w = static_cast<float>(cut.tw) * f_sx * f_vsx * f_scale;
+        const float dest_h = static_cast<float>(cut.th) * f_sy * f_vsy * f_scale;
+        if (dest_w == 0.0f || dest_h == 0.0f)
+            return;
+        const float right_x = dest_x + dest_w, bottom_y = dest_y + dest_h;
+        if (std::max(dest_x, right_x) <= 0.0f || std::max(dest_y, bottom_y) <= 0.0f ||
+            std::min(dest_x, right_x) >= static_cast<float>(canvas.width()) ||
+            std::min(dest_y, bottom_y) >= static_cast<float>(canvas.height()))
+            return;
+#else
         const double scale = canvas.render_scale();
         const double dest_x = ((draw_x - view_x_) * view_sx_ + port_x_) * scale;
         const double dest_y = ((draw_y - view_y_) * view_sy_ + port_y_) * scale;
@@ -2063,6 +2085,7 @@ void GameAssets::draw_tile(Canvas &canvas,
         if (std::max(dest_x, right_x) <= 0 || std::max(dest_y, bottom_y) <= 0 ||
             std::min(dest_x, right_x) >= canvas.width() || std::min(dest_y, bottom_y) >= canvas.height())
             return;
+#endif
         const auto page_key = (static_cast<std::uint64_t>(cache_generation_) << 32) |
                               (static_cast<std::uint32_t>(r.page) + 1U);
         int page_w = pages_[static_cast<std::size_t>(r.page)].width;
@@ -2070,6 +2093,10 @@ void GameAssets::draw_tile(Canvas &canvas,
 #if REGML_WII
         const bool cached = ensure_wii_gpu_page(r.page, page_key, page_w, page_h);
 #elif REGML_DSI
+        const unsigned rgb = color & 0xffffffU;
+        const unsigned tint = ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff);
+        const unsigned a8 = color >> 24;
+        const float alpha_f = (a8 == 255U) ? 1.0f : static_cast<float>(a8) * (1.0f / 255.0f);
         const bool allow_cut_cache =
             cut.w > 0 && cut.h > 0 &&
             ((cut.w <= 256 && cut.h <= 256) ||
@@ -2082,27 +2109,24 @@ void GameAssets::draw_tile(Canvas &canvas,
                 (static_cast<std::uint64_t>(cut.y & 0x3FF) << 20) |
                 (static_cast<std::uint64_t>(cut.w & 0x3FF) << 10) |
                 static_cast<std::uint64_t>(cut.h & 0x3FF);
-            if (!dsi_gpu_has_cached_image(cut_key)) {
-                if (read_dsi_texpack_region_rgb5a1(r.page, cut.x, cut.y, cut.w, cut.h, dsi_sub_pixels_u16_)) {
-                    dsi_gpu_preload_rgb5a1(dsi_sub_pixels_u16_, cut.w, cut.h, cut_key);
-                } else {
-                    const auto &page = load_page(r.page);
-                    if (!page.pixels.empty() && page.width > 0 && page.height > 0) {
-                        dsi_gpu_preload_image(page.pixels, page.width, cut.x, cut.y, cut.w, cut.h, cut_key);
-                    }
+            float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+            if (transform & mirror_mask) std::swap(u0, u1);
+            if (transform & flip_mask) std::swap(v0, v1);
+            if (dsi_gpu_cached_sub_image(dest_x, dest_y, dest_w, dest_h,
+                                         u0, v0, u1, v1, tint, alpha_f, cut_key)) {
+                return;
+            }
+            if (read_dsi_texpack_region_rgb5a1(r.page, cut.x, cut.y, cut.w, cut.h, dsi_sub_pixels_u16_)) {
+                dsi_gpu_preload_rgb5a1(dsi_sub_pixels_u16_, cut.w, cut.h, cut_key);
+            } else {
+                const auto &page = load_page(r.page);
+                if (!page.pixels.empty() && page.width > 0 && page.height > 0) {
+                    dsi_gpu_preload_image(page.pixels, page.width, cut.x, cut.y, cut.w, cut.h, cut_key);
                 }
             }
-            if (dsi_gpu_has_cached_image(cut_key)) {
-                float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
-                if (transform & mirror_mask) std::swap(u0, u1);
-                if (transform & flip_mask) std::swap(v0, v1);
-                const unsigned rgb = color & 0xffffffU;
-                const unsigned tint = ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff);
-                const double alpha = static_cast<double>(color >> 24) / 255.0;
-                if (dsi_gpu_cached_sub_image(dest_x, dest_y, dest_w, dest_h,
-                                             u0, v0, u1, v1, tint, alpha, cut_key)) {
-                    return;
-                }
+            if (dsi_gpu_cached_sub_image(dest_x, dest_y, dest_w, dest_h,
+                                         u0, v0, u1, v1, tint, alpha_f, cut_key)) {
+                return;
             }
         }
         const bool cached = ensure_dsi_gpu_page(r.page, page_key, page_w, page_h);
@@ -2128,9 +2152,11 @@ void GameAssets::draw_tile(Canvas &canvas,
             float v1 = (static_cast<float>(cut.y + cut.h) - kTexelInset) * inv_h;
             if (transform & mirror_mask) std::swap(u0, u1);
             if (transform & flip_mask) std::swap(v0, v1);
+#if !REGML_DSI
             const unsigned rgb = color & 0xffffffU;
             const unsigned tint = ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff);
             const double alpha = static_cast<double>(color >> 24) / 255.0;
+#endif
 #if REGML_WII
             if (wii_gpu_cached_sub_image(dest_x, dest_y, dest_w, dest_h,
                                          u0, v0, u1, v1, tint, alpha, page_key)) {
@@ -2138,7 +2164,7 @@ void GameAssets::draw_tile(Canvas &canvas,
             }
 #elif REGML_DSI
             if (dsi_gpu_cached_sub_image(dest_x, dest_y, dest_w, dest_h,
-                                         u0, v0, u1, v1, tint, alpha, page_key)) {
+                                         u0, v0, u1, v1, tint, alpha_f, page_key)) {
                 return;
             }
 #else
@@ -2149,6 +2175,10 @@ void GameAssets::draw_tile(Canvas &canvas,
 #endif
         }
     }
+#endif
+#if REGML_DSI
+    const auto draw_x = x + (left - source_x) * sx;
+    const auto draw_y = y + (top - source_y) * sy;
 #endif
     if (!transform) {
         blit(canvas, cut, draw_x, draw_y, sx, sy, 0, color & 0xffffff,
@@ -2409,6 +2439,78 @@ void GameAssets::blit(Canvas &canvas,
                       double angle,
                       unsigned color,
                       double alpha) {
+#if REGML_DSI
+    if (canvas.gpu_target()) {
+        if (sx == 0 || sy == 0 || r.w == 0 || r.h == 0 || alpha <= 0 || view_sx_ == 0 || view_sy_ == 0)
+            return;
+        const float f_scale = static_cast<float>(canvas.render_scale());
+        const float f_vsx = static_cast<float>(view_sx_);
+        const float f_vsy = static_cast<float>(view_sy_);
+        const float fx = ((static_cast<float>(x) - static_cast<float>(view_x_)) * f_vsx +
+                          static_cast<float>(port_x_)) *
+                         f_scale;
+        const float fy = ((static_cast<float>(y) - static_cast<float>(view_y_)) * f_vsy +
+                          static_cast<float>(port_y_)) *
+                         f_scale;
+        const float fsx = static_cast<float>(sx) * f_vsx * f_scale;
+        const float fsy = static_cast<float>(sy) * f_vsy * f_scale;
+        const float fw = static_cast<float>(r.tw) * fsx;
+        const float fh = static_cast<float>(r.th) * fsy;
+        const float fcw = static_cast<float>(canvas.width());
+        const float fch = static_cast<float>(canvas.height());
+        if (angle == 0.0) {
+            const float right = fx + fw, bottom = fy + fh;
+            if (std::max(fx, right) <= 0.0f || std::max(fy, bottom) <= 0.0f ||
+                std::min(fx, right) >= fcw || std::min(fy, bottom) >= fch)
+                return;
+        } else {
+            const float radians = static_cast<float>(angle) * (3.14159265f / 180.0f);
+            const float cs = std::cos(radians), sn = std::sin(radians);
+            const float w_cs = fw * cs, w_sn = fw * sn;
+            const float h_cs = fh * cs, h_sn = fh * sn;
+            const float xx[] = {fx, fx + w_cs, fx + h_sn, fx + w_cs + h_sn};
+            const float yy[] = {fy, fy - w_sn, fy + h_cs, fy - w_sn + h_cs};
+            if (*std::max_element(xx, xx + 4) <= 0.0f || *std::max_element(yy, yy + 4) <= 0.0f ||
+                *std::min_element(xx, xx + 4) >= fcw || *std::min_element(yy, yy + 4) >= fch)
+                return;
+        }
+        const unsigned tint = ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff);
+        const auto key = image_cache_key(r);
+        if (dsi_gpu_cached_image(r.w, r.h, fx, fy, fw, fh, angle, tint, alpha, key))
+            return;
+        if (read_dsi_texpack_region_rgb5a1(r.page, r.x, r.y, r.w, r.h, dsi_sub_pixels_u16_)) {
+            dsi_gpu_preload_rgb5a1(dsi_sub_pixels_u16_, r.w, r.h, key);
+            (void)dsi_gpu_cached_image(r.w, r.h, fx, fy, fw, fh, angle, tint, alpha, key);
+            return;
+        }
+        if (r.page >= 0 && static_cast<std::size_t>(r.page) < pages_.size()) {
+            const auto page_key = (static_cast<std::uint64_t>(cache_generation_) << 32) |
+                                  (static_cast<std::uint32_t>(r.page) + 1U);
+            int page_w = 0, page_h = 0;
+            if (ensure_dsi_gpu_page(r.page, page_key, page_w, page_h) && page_w > 0 && page_h > 0) {
+                const float inv_w = 1.0f / static_cast<float>(page_w);
+                const float inv_h = 1.0f / static_cast<float>(page_h);
+                const float u0 = static_cast<float>(r.x) * inv_w;
+                const float v0 = static_cast<float>(r.y) * inv_h;
+                const float u1 = static_cast<float>(r.x + r.w) * inv_w;
+                const float v1 = static_cast<float>(r.y + r.h) * inv_h;
+                if (dsi_gpu_cached_sub_image(fx, fy, fw, fh,
+                                             u0, v0, u1, v1, tint, alpha, page_key, angle)) {
+                    return;
+                }
+            }
+        }
+        int source_x = 0, source_y = 0;
+        const auto &page = region_pixels(r, source_x, source_y);
+        if (!page.pixels.empty()) {
+            dsi_gpu_image(page.pixels, page.width, source_x, source_y, r.w, r.h, fx, fy, fw, fh,
+                          angle, tint, alpha, key);
+            if (&page == &scratch_region_)
+                release_scratch_region();
+        }
+        return;
+    }
+#endif
     const double render_scale = canvas.render_scale();
     x = ((x - view_x_) * view_sx_ + port_x_) * render_scale;
     y = ((y - view_y_) * view_sy_ + port_y_) * render_scale;
@@ -2422,7 +2524,7 @@ void GameAssets::blit(Canvas &canvas,
         return;
     int source_x = 0, source_y = 0;
     const unsigned tint = ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff);
-#if REGML_WII || REGML_DSI || REGML_GLMODERN || REGML_GX2
+#if REGML_WII || REGML_GLMODERN || REGML_GX2
     if (canvas.gpu_target()) {
 #if REGML_WII || REGML_DSI || REGML_GLMODERN || REGML_GX2
         const double w = r.tw * sx, h = r.th * sy;
@@ -2834,6 +2936,18 @@ void GameAssets::draw_sprite(Canvas &canvas,
     if (region_index == std::numeric_limits<std::uint32_t>::max())
         return;
     const auto &r = regions_[region_index].region;
+#if REGML_DSI
+    const float fsx = static_cast<float>(sx), fsy = static_cast<float>(sy);
+    const float ox = static_cast<float>(r.tx - spr.ox) * fsx, oy = static_cast<float>(r.ty - spr.oy) * fsy;
+    if (angle == 0.0) {
+        blit(canvas, r, static_cast<float>(x) + ox, static_cast<float>(y) + oy, sx, sy, 0, color, alpha);
+        return;
+    }
+    const float rad = static_cast<float>(angle) * (3.14159265f / 180.0f);
+    const float cs = std::cos(rad), sn = std::sin(rad);
+    blit(canvas, r, static_cast<float>(x) + ox * cs + oy * sn, static_cast<float>(y) - ox * sn + oy * cs,
+         sx, sy, angle, color, alpha);
+#else
     const double ox = (r.tx - spr.ox) * sx, oy = (r.ty - spr.oy) * sy;
     if (angle == 0) {
         blit(canvas, r, x + ox, y + oy, sx, sy, 0, color, alpha);
@@ -2843,6 +2957,7 @@ void GameAssets::draw_sprite(Canvas &canvas,
     const double cs = std::cos(rad), sn = std::sin(rad);
     blit(canvas, r, x + ox * cs + oy * sn, y - ox * sn + oy * cs,
          sx, sy, angle, color, alpha);
+#endif
 }
 void GameAssets::draw_sprite_stretched(Canvas &canvas,
                                        int id,
@@ -3157,44 +3272,44 @@ void GameAssets::draw_sprite_part(Canvas &canvas,
         if (wii_gpu_cached_sub_image(dest_x, dest_y, dest_w, dest_h, u0, v0, u1, v1, tint, alpha, base_key))
             return;
 #elif REGML_DSI
-        if (!dsi_gpu_has_cached_image(base_key)) {
-            if (read_dsi_texpack_region_rgb5a1(r.page, r.x, r.y, r.w, r.h, dsi_sub_pixels_u16_)) {
-                dsi_gpu_preload_rgb5a1(dsi_sub_pixels_u16_, r.w, r.h, base_key);
-            } else {
-                bool used_page = false;
-                if (r.page >= 0 && static_cast<std::size_t>(r.page) < pages_.size()) {
-                    const auto page_key = (static_cast<std::uint64_t>(cache_generation_) << 32) |
-                                          (static_cast<std::uint32_t>(r.page) + 1U);
-                    int page_w = 0, page_h = 0;
-                    if (ensure_dsi_gpu_page(r.page, page_key, page_w, page_h) && page_w > 0 && page_h > 0) {
-                        const float inv_w = 1.0f / static_cast<float>(page_w);
-                        const float inv_h = 1.0f / static_cast<float>(page_h);
-                        const float pu0 = (static_cast<float>(r.x) + static_cast<float>(ix - r.tx) * r.w / r.tw +
-                                           kTexelInset) *
-                                          inv_w;
-                        const float pv0 = (static_cast<float>(r.y) + static_cast<float>(iy - r.ty) * r.h / r.th +
-                                           kTexelInset) *
-                                          inv_h;
-                        const float pu1 = (static_cast<float>(r.x) + static_cast<float>(ir - r.tx) * r.w / r.tw -
-                                           kTexelInset) *
-                                          inv_w;
-                        const float pv1 = (static_cast<float>(r.y) + static_cast<float>(ib - r.ty) * r.h / r.th -
-                                           kTexelInset) *
-                                          inv_h;
-                        if (dsi_gpu_cached_sub_image(dest_x, dest_y, dest_w, dest_h, pu0, pv0, pu1, pv1, tint,
-                                                     alpha, page_key))
-                            return;
-                        used_page = true;
-                    }
+        if (dsi_gpu_cached_sub_image(dest_x, dest_y, dest_w, dest_h, u0, v0, u1, v1, tint, alpha, base_key))
+            return;
+        if (read_dsi_texpack_region_rgb5a1(r.page, r.x, r.y, r.w, r.h, dsi_sub_pixels_u16_)) {
+            dsi_gpu_preload_rgb5a1(dsi_sub_pixels_u16_, r.w, r.h, base_key);
+        } else {
+            bool used_page = false;
+            if (r.page >= 0 && static_cast<std::size_t>(r.page) < pages_.size()) {
+                const auto page_key = (static_cast<std::uint64_t>(cache_generation_) << 32) |
+                                      (static_cast<std::uint32_t>(r.page) + 1U);
+                int page_w = 0, page_h = 0;
+                if (ensure_dsi_gpu_page(r.page, page_key, page_w, page_h) && page_w > 0 && page_h > 0) {
+                    const float inv_w = 1.0f / static_cast<float>(page_w);
+                    const float inv_h = 1.0f / static_cast<float>(page_h);
+                    const float pu0 = (static_cast<float>(r.x) + static_cast<float>(ix - r.tx) * r.w / r.tw +
+                                       kTexelInset) *
+                                      inv_w;
+                    const float pv0 = (static_cast<float>(r.y) + static_cast<float>(iy - r.ty) * r.h / r.th +
+                                       kTexelInset) *
+                                      inv_h;
+                    const float pu1 = (static_cast<float>(r.x) + static_cast<float>(ir - r.tx) * r.w / r.tw -
+                                       kTexelInset) *
+                                      inv_w;
+                    const float pv1 = (static_cast<float>(r.y) + static_cast<float>(ib - r.ty) * r.h / r.th -
+                                       kTexelInset) *
+                                      inv_h;
+                    if (dsi_gpu_cached_sub_image(dest_x, dest_y, dest_w, dest_h, pu0, pv0, pu1, pv1, tint,
+                                                 alpha, page_key))
+                        return;
+                    used_page = true;
                 }
-                if (!used_page) {
-                    int src_x = 0, src_y = 0;
-                    const auto &page = region_pixels(r, src_x, src_y);
-                    if (!page.pixels.empty()) {
-                        dsi_gpu_preload_image(page.pixels, page.width, src_x, src_y, r.w, r.h, base_key);
-                        if (&page == &scratch_region_)
-                            release_scratch_region();
-                    }
+            }
+            if (!used_page) {
+                int src_x = 0, src_y = 0;
+                const auto &page = region_pixels(r, src_x, src_y);
+                if (!page.pixels.empty()) {
+                    dsi_gpu_preload_image(page.pixels, page.width, src_x, src_y, r.w, r.h, base_key);
+                    if (&page == &scratch_region_)
+                        release_scratch_region();
                 }
             }
         }
@@ -3411,7 +3526,8 @@ void GameAssets::draw_text(Canvas &canvas,
     const auto &f = fonts_[static_cast<std::size_t>(font)];
     const auto &atlas = *f.atlas;
     const double start = halign != 0 ? -text_width(font, text) * halign / 2.0 : 0.0;
-    double lx = start, ly = -text_height(font) * valign / 2.0;
+    const double font_h = text_height(font);
+    double lx = start, ly = -font_h * valign / 2.0;
 
 
 
@@ -3435,12 +3551,17 @@ void GameAssets::draw_text(Canvas &canvas,
                 : page_key;
         bool cached = false;
         if (use_font_subatlas) {
-            bool tp_ok = false;
-            if (!dsi_gpu_has_cached_image(active_key)) {
-                tp_ok = read_dsi_texpack_region_rgb5a1(atlas.page, atlas.x, atlas.y, atlas.w, atlas.h, dsi_sub_pixels_u16_);
-                if (tp_ok) {
+            if (dsi_gpu_has_cached_image(active_key)) {
+                cached = true;
+                if (page_w <= 0 || page_h <= 0)
                     (void)page_dimensions(atlas.page, page_w, page_h);
-                    dsi_gpu_preload_rgb5a1(dsi_sub_pixels_u16_, atlas.w, atlas.h, active_key);
+            } else {
+                const bool tp_ok =
+                    read_dsi_texpack_region_rgb5a1(atlas.page, atlas.x, atlas.y, atlas.w, atlas.h, dsi_sub_pixels_u16_);
+                if (tp_ok) {
+                    if (page_w <= 0 || page_h <= 0)
+                        (void)page_dimensions(atlas.page, page_w, page_h);
+                    dsi_gpu_preload_font_rgb5a1(dsi_sub_pixels_u16_, atlas.w, atlas.h, active_key);
                 } else {
                     const auto &page = load_page(atlas.page);
                     page_w = page.width;
@@ -3450,17 +3571,15 @@ void GameAssets::draw_text(Canvas &canvas,
                                               active_key);
                     }
                 }
-            } else {
-                (void)page_dimensions(atlas.page, page_w, page_h);
-            }
-            cached = dsi_gpu_has_cached_image(active_key);
-            if (!cached) {
-                static bool warned_font = false;
-                if (!warned_font) {
-                    warned_font = true;
-                    std::printf("DSi font miss f=%d p=%d %dx%d tp=%d\n",
-                                font, atlas.page, atlas.w, atlas.h, tp_ok ? 1 : 0);
-                    std::fflush(stdout);
+                cached = dsi_gpu_has_cached_image(active_key);
+                if (!cached) {
+                    static bool warned_font = false;
+                    if (!warned_font) {
+                        warned_font = true;
+                        std::printf("DSi font miss f=%d p=%d %dx%d tp=%d\n",
+                                    font, atlas.page, atlas.w, atlas.h, tp_ok ? 1 : 0);
+                        std::fflush(stdout);
+                    }
                 }
             }
         } else {
@@ -3480,25 +3599,29 @@ void GameAssets::draw_text(Canvas &canvas,
 #endif
         if (page_w > 0 && page_h > 0 && cached) {
             const unsigned tint = ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff);
-            const float inv_w = 1.0f / static_cast<float>(page_w);
-            const float inv_h = 1.0f / static_cast<float>(page_h);
-            int orig_w = page_w, orig_h = page_h;
-            if (static_cast<std::size_t>(atlas.page) < dsi_texpack_pages_.size() &&
-                dsi_texpack_pages_[static_cast<std::size_t>(atlas.page)].valid) {
-                orig_w = static_cast<int>(dsi_texpack_pages_[static_cast<std::size_t>(atlas.page)].orig_w);
-                orig_h = static_cast<int>(dsi_texpack_pages_[static_cast<std::size_t>(atlas.page)].orig_h);
-            }
-            const float inv_orig_w = 1.0f / static_cast<float>(orig_w);
-            const float inv_orig_h = 1.0f / static_cast<float>(orig_h);
-            const double line_advance = text_height(font) + 2;
-            const double scale = canvas.render_scale();
-            const double total_sx = sx * view_sx_ * scale;
-            const double total_sy = sy * view_sy_ * scale;
-            const double base_x = (x - view_x_) * view_sx_ * scale + port_x_ * scale;
-            const double base_y = (y - view_y_) * view_sy_ * scale + port_y_ * scale;
+            const auto page_idx = static_cast<std::size_t>(atlas.page);
+            const bool has_tp_page = page_idx < dsi_texpack_pages_.size() && dsi_texpack_pages_[page_idx].valid;
+            const int orig_w = has_tp_page ? static_cast<int>(dsi_texpack_pages_[page_idx].orig_w) : page_w;
+            const int orig_h = has_tp_page ? static_cast<int>(dsi_texpack_pages_[page_idx].orig_h) : page_h;
+            const float f_line_advance = static_cast<float>(font_h) + 2.0f;
+            const float f_scale = static_cast<float>(canvas.render_scale());
+            const float f_vsx = static_cast<float>(view_sx_);
+            const float f_vsy = static_cast<float>(view_sy_);
+            const float total_sx = static_cast<float>(sx) * f_vsx * f_scale;
+            const float total_sy = static_cast<float>(sy) * f_vsy * f_scale;
+            const float base_x = ((static_cast<float>(x) - static_cast<float>(view_x_)) * f_vsx +
+                                  static_cast<float>(port_x_)) *
+                                 f_scale;
+            const float base_y = ((static_cast<float>(y) - static_cast<float>(view_y_)) * f_vsy +
+                                  static_cast<float>(port_y_)) *
+                                 f_scale;
+            const float f_start = static_cast<float>(start);
+            float flx = f_start;
+            float fly = static_cast<float>(ly);
+            float draw_y = base_y + fly * total_sy;
 #if REGML_DSI
-            const float dsi_scale_x = static_cast<float>(page_w) * inv_orig_w;
-            const float dsi_scale_y = static_cast<float>(page_h) * inv_orig_h;
+            const float dsi_scale_x = (orig_w == page_w) ? 1.0f : static_cast<float>(page_w) / static_cast<float>(orig_w);
+            const float dsi_scale_y = (orig_h == page_h) ? 1.0f : static_cast<float>(page_h) / static_cast<float>(orig_h);
             const float dsi_frac_x = f.has_orig_atlas
                                          ? (static_cast<float>(f.orig_atlas_x) * dsi_scale_x -
                                             static_cast<float>(atlas.x))
@@ -3507,26 +3630,31 @@ void GameAssets::draw_text(Canvas &canvas,
                                          ? (static_cast<float>(f.orig_atlas_y) * dsi_scale_y -
                                             static_cast<float>(atlas.y))
                                          : 0.0f;
-            const float dsi_inv_atlas_w = use_font_subatlas ? (1.0f / static_cast<float>(atlas.w)) : inv_w;
-            const float dsi_inv_atlas_h = use_font_subatlas ? (1.0f / static_cast<float>(atlas.h)) : inv_h;
+            const float dsi_inv_atlas_w = 1.0f / static_cast<float>(use_font_subatlas ? atlas.w : page_w);
+            const float dsi_inv_atlas_h = 1.0f / static_cast<float>(use_font_subatlas ? atlas.h : page_h);
             const float dsi_atlas_x = use_font_subatlas ? 0.0f : static_cast<float>(atlas.x);
             const float dsi_atlas_y = use_font_subatlas ? 0.0f : static_cast<float>(atlas.y);
+#else
+            const float inv_w = 1.0f / static_cast<float>(page_w);
+            const float inv_h = 1.0f / static_cast<float>(page_h);
+            const float inv_orig_w = 1.0f / static_cast<float>(orig_w);
+            const float inv_orig_h = 1.0f / static_cast<float>(orig_h);
 #endif
             for (char raw : text) {
                 const auto ch = static_cast<unsigned char>(raw);
                 if (ch == '\n' || ch == '#') {
-                    lx = start;
-                    ly += line_advance;
+                    flx = f_start;
+                    fly += f_line_advance;
+                    draw_y = base_y + fly * total_sy;
                     continue;
                 }
                 if (!f.has_glyph[ch])
                     continue;
                 const auto &g = f.glyphs[ch];
                 if (g.w > 0 && g.h > 0) {
-                    const double draw_x = base_x + (lx + g.offset) * total_sx;
-                    const double draw_y = base_y + ly * total_sy;
-                    const double draw_w = g.w * total_sx;
-                    const double draw_h = g.h * total_sy;
+                    const float draw_x = base_x + (flx + static_cast<float>(g.offset)) * total_sx;
+                    const float draw_w = static_cast<float>(g.w) * total_sx;
+                    const float draw_h = static_cast<float>(g.h) * total_sy;
 #if REGML_WII
                     const float u0 = static_cast<float>(atlas.x) * inv_w + static_cast<float>(g.x) * inv_orig_w;
                     const float v0 = static_cast<float>(atlas.y) * inv_h + static_cast<float>(g.y) * inv_orig_h;
@@ -3538,7 +3666,7 @@ void GameAssets::draw_text(Canvas &canvas,
                                                   u0, v0, u1, v1, tint, alpha, page_key)) {
                         Region r{atlas.x + g.x, atlas.y + g.y, g.w, g.h, 0, 0, g.w, g.h, atlas.page};
                         r.alpha_mode = g.alpha_mode;
-                        blit(canvas, r, x + (lx + g.offset) * sx, y + ly * sy, sx, sy, 0, color, alpha);
+                        blit(canvas, r, x + (flx + g.offset) * sx, y + fly * sy, sx, sy, 0, color, alpha);
                         g.alpha_mode = r.alpha_mode;
                     }
 #elif REGML_DSI
@@ -3561,7 +3689,7 @@ void GameAssets::draw_text(Canvas &canvas,
                         const int gh = orig_h != page_h ? std::max(1, static_cast<int>(g.h * page_h / orig_h)) : g.h;
                         Region r{atlas.x + gx, atlas.y + gy, gw, gh, 0, 0, g.w, g.h, atlas.page};
                         r.alpha_mode = g.alpha_mode;
-                        blit(canvas, r, x + (lx + g.offset) * sx, y + ly * sy, sx, sy, 0, color, alpha);
+                        blit(canvas, r, x + (flx + g.offset) * sx, y + fly * sy, sx, sy, 0, color, alpha);
                         g.alpha_mode = r.alpha_mode;
                     }
 #else
@@ -3575,7 +3703,7 @@ void GameAssets::draw_text(Canvas &canvas,
                                                   u0, v0, u1, v1, tint, alpha, page_key);
 #endif
                 }
-                lx += g.shift;
+                flx += static_cast<float>(g.shift);
             }
             return;
         }

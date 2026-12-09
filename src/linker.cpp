@@ -267,6 +267,11 @@ LinkedPackage link_legacy_package(const Package &package,
         if (variable) {
             symbol.instance_type = data.i32(at + 4);
             symbol.variable_id = data.i32(at + 8);
+            symbol.read_side_effect = (symbol.name == "depth" || symbol.name == "layer");
+            symbol.write_side_effect =
+                symbol.read_side_effect ||
+                (symbol.name == "speed" || symbol.name == "direction" || symbol.name == "hspeed" ||
+                 symbol.name == "vspeed");
         }
         const auto occurrence_field = at + (variable ? 12U : 4U);
         symbol.occurrences = data.u32(occurrence_field);

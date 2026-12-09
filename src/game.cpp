@@ -23,6 +23,9 @@
 #if REGML_GX2
 #include "gx2/gx2_gpu.hpp"
 #endif
+#if REGML_DSI
+#include "platform/dsi/jit_arm.hpp"
+#endif
 #if REGML_WII
 #include "platform/wii/gpu.hpp"
 #include "platform/wii/host.hpp"
@@ -661,7 +664,7 @@ ArrayPtr matrix_value(const Matrix4 &matrix) {
     return result;
 }
 Matrix4 matrix_from_value(const Value &value) {
-    const auto *array = std::get_if<ArrayPtr>(&value);
+    const auto array = value_get_if<ArrayPtr>(&value);
     if (!array || !*array)
         throw Error(ErrorKind::vm, "matrix argument must be a 16-element array");
     Matrix4 result{};
@@ -828,42 +831,12 @@ struct GameSession::Impl {
     // ds maps can have any game data as keys, so they need their own storage
     // instead of sharing the bytecode name pool
     struct DynamicValue {
-        using Storage = std::variant<std::int32_t,
-                                     double,
-                                     bool,
-                                     PackageString,
-                                     std::monostate,
-                                     ArrayPtr,
-                                     FunctionReference,
-                                     CallablePtr,
-                                     StructPtr,
-                                     std::shared_ptr<std::string>>;
-        Storage stored = std::monostate{};
+        Value stored = std::monostate{};
 
         DynamicValue() = default;
-        explicit DynamicValue(const Value &value) {
-            std::visit(
-                [&](const auto &item) {
-                    using T = std::decay_t<decltype(item)>;
-                    if constexpr (std::is_same_v<T, std::string>)
-                        stored = std::make_shared<std::string>(item);
-                    else
-                        stored = item;
-                },
-                value);
-        }
+        explicit DynamicValue(const Value &value) : stored(value) {}
 
-        Value to_value() const {
-            return std::visit(
-                [](const auto &item) -> Value {
-                    using T = std::decay_t<decltype(item)>;
-                    if constexpr (std::is_same_v<T, std::shared_ptr<std::string>>)
-                        return *item;
-                    else
-                        return item;
-                },
-                stored);
-        }
+        Value to_value() const { return stored; }
     };
     struct DynamicMapKeyView {
         bool string_key;
@@ -927,9 +900,9 @@ struct GameSession::Impl {
             DynamicValue second;
 
             [[nodiscard]] std::string_view key_view() const noexcept {
-                if (const auto *pkg = std::get_if<PackageString>(&key))
+                if (const auto pkg = value_get_if<PackageString>(&key))
                     return pkg->value;
-                const auto *str = std::get_if<std::shared_ptr<std::string>>(&key);
+                const auto str = value_get_if<std::shared_ptr<std::string>>(&key);
                 return (str && *str) ? std::string_view(**str) : std::string_view{};
             }
             [[nodiscard]] std::string prefixed_key() const {
@@ -1004,8 +977,8 @@ struct GameSession::Impl {
             Entry entry;
             entry.alive = true;
             entry.string_key = key.string_key;
-            if (raw_key && std::holds_alternative<PackageString>(*raw_key))
-                entry.key = std::get<PackageString>(*raw_key);
+            if (raw_key && value_holds<PackageString>(*raw_key))
+                entry.key = value_get<PackageString>(*raw_key);
             else
                 entry.key = std::make_shared<std::string>(key.value);
             entry.second = DynamicValue(value);
@@ -1144,6 +1117,175 @@ struct GameSession::Impl {
         int type = 0, subtype = 0, object = 0;
     };
     std::vector<EventFrame> event_stack;
+    enum class FastBuiltin : std::uint8_t {
+        none = 0,
+        draw_text,
+        draw_text_color,
+        draw_text_transformed,
+        draw_sprite,
+        draw_sprite_ext,
+        draw_self,
+        draw_set_color,
+        draw_set_alpha,
+        draw_set_font,
+        draw_rectangle,
+        draw_rectangle_color,
+        string_char_at,
+        string_length,
+        string_width,
+        string_height,
+        ord,
+        chr,
+        round,
+        floor,
+        ceil,
+        ossafe_fill_rectangle
+    };
+    struct ProgramCallTarget {
+        FastBuiltin builtin = FastBuiltin::none;
+        int script_code = -1;
+    };
+    struct ProgramExecMeta {
+        int code = -1;
+        std::size_t instruction_count = 0;
+        std::size_t last_used_frame = 0;
+        std::vector<DataType> stack_types;
+        std::vector<std::uint32_t> branch_targets;
+        std::vector<ProgramCallTarget> call_targets;
+    };
+    std::array<ProgramExecMeta, 64> program_exec_meta{};
+    [[nodiscard]] static FastBuiltin resolve_fast_builtin(std::string_view name) noexcept {
+        if (name.empty())
+            return FastBuiltin::none;
+        switch (name[0]) {
+        case 'd':
+            if (name == "draw_text") return FastBuiltin::draw_text;
+            if (name == "draw_text_color" || name == "draw_text_colour") return FastBuiltin::draw_text_color;
+            if (name == "draw_text_transformed") return FastBuiltin::draw_text_transformed;
+            if (name == "draw_sprite") return FastBuiltin::draw_sprite;
+            if (name == "draw_sprite_ext") return FastBuiltin::draw_sprite_ext;
+            if (name == "draw_self") return FastBuiltin::draw_self;
+            if (name == "draw_set_color" || name == "draw_set_colour") return FastBuiltin::draw_set_color;
+            if (name == "draw_set_alpha") return FastBuiltin::draw_set_alpha;
+            if (name == "draw_set_font") return FastBuiltin::draw_set_font;
+            if (name == "draw_rectangle") return FastBuiltin::draw_rectangle;
+            if (name == "draw_rectangle_color" || name == "draw_rectangle_colour")
+                return FastBuiltin::draw_rectangle_color;
+            break;
+        case 's':
+            if (name == "string_char_at") return FastBuiltin::string_char_at;
+            if (name == "string_length" || name == "string_byte_length" || name == "strlen")
+                return FastBuiltin::string_length;
+            if (name == "string_width") return FastBuiltin::string_width;
+            if (name == "string_height") return FastBuiltin::string_height;
+            break;
+        case 'o':
+            if (name == "ord") return FastBuiltin::ord;
+            if (name == "ossafe_fill_rectangle") return FastBuiltin::ossafe_fill_rectangle;
+            break;
+        case 'r':
+            if (name == "round") return FastBuiltin::round;
+            break;
+        case 'f':
+            if (name == "floor") return FastBuiltin::floor;
+            break;
+        case 'c':
+            if (name == "chr") return FastBuiltin::chr;
+            if (name == "ceil") return FastBuiltin::ceil;
+            break;
+        default:
+            break;
+        }
+        return FastBuiltin::none;
+    }
+    [[nodiscard]] static DataType compute_stack_type(const Instruction &ins) noexcept {
+        const auto opcode = ins.opcode();
+        if (opcode == Opcode::call || opcode == Opcode::call_v || opcode == Opcode::extended)
+            return DataType::variable;
+        if (opcode == Opcode::cmp)
+            return DataType::boolean;
+        if (opcode == Opcode::neg || opcode == Opcode::bit_not)
+            return ins.type2();
+        if (opcode == Opcode::add || opcode == Opcode::sub || opcode == Opcode::mul ||
+            opcode == Opcode::div || opcode == Opcode::rem || opcode == Opcode::mod) {
+            const auto right_type = ins.type1;
+            const auto left_type = ins.type2();
+            if (right_type == DataType::variable || left_type == DataType::variable)
+                return DataType::variable;
+            if (opcode == Opcode::add && right_type == DataType::string && left_type == DataType::string)
+                return DataType::string;
+            if (right_type == DataType::real || left_type == DataType::real)
+                return DataType::real;
+            if (right_type == DataType::float32 || left_type == DataType::float32)
+                return DataType::float32;
+            if (right_type == DataType::int64 || left_type == DataType::int64)
+                return DataType::int64;
+            if (right_type == DataType::boolean && left_type == DataType::boolean)
+                return DataType::boolean;
+            return DataType::int32;
+        }
+        if (opcode == Opcode::bit_and || opcode == Opcode::bit_or || opcode == Opcode::bit_xor ||
+            opcode == Opcode::shl || opcode == Opcode::shr) {
+            const auto right_type = ins.type1;
+            const auto left_type = ins.type2();
+            if (right_type == DataType::variable || left_type == DataType::variable)
+                return DataType::variable;
+            if (right_type == DataType::boolean && left_type == DataType::boolean)
+                return DataType::boolean;
+            return DataType::int32;
+        }
+        return ins.type1;
+    }
+    const ProgramExecMeta *ensure_program_exec_meta(int code, const Program &program) {
+        const auto n = program.instructions.size();
+        if (code < 0 || n == 0 || n > 2048)
+            return nullptr;
+        std::size_t lru_idx = 0;
+        std::size_t oldest_frame = std::numeric_limits<std::size_t>::max();
+        for (std::size_t i = 0; i < program_exec_meta.size(); ++i) {
+            auto &entry = program_exec_meta[i];
+            if (entry.code == code && entry.instruction_count == n && entry.stack_types.size() == n) {
+                entry.last_used_frame = frame;
+                return &entry;
+            }
+            if (entry.code < 0) {
+                lru_idx = i;
+                oldest_frame = 0;
+                break;
+            }
+            if (entry.last_used_frame < oldest_frame) {
+                oldest_frame = entry.last_used_frame;
+                lru_idx = i;
+            }
+        }
+        auto &meta = program_exec_meta[lru_idx];
+        meta.code = code;
+        meta.instruction_count = n;
+        meta.last_used_frame = frame;
+        meta.stack_types.resize(n);
+        meta.branch_targets.assign(n, std::numeric_limits<std::uint32_t>::max());
+        meta.call_targets.assign(n, ProgramCallTarget{});
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto &ins = program.instructions[i];
+            meta.stack_types[i] = compute_stack_type(ins);
+            const auto op = ins.opcode();
+            if ((op == Opcode::branch || op == Opcode::branch_true || op == Opcode::branch_false) &&
+                ins.has_branch_target()) {
+                if (const auto t = program.instruction_at(ins.branch_target_value()))
+                    meta.branch_targets[i] = static_cast<std::uint32_t>(*t);
+            } else if (op == Opcode::call && ins.symbol_id != Instruction::no_symbol &&
+                       static_cast<std::size_t>(ins.symbol_id) < linked.functions.size()) {
+                const auto &fn_name = linked.functions[static_cast<std::size_t>(ins.symbol_id)].name;
+                const auto fb = resolve_fast_builtin(fn_name);
+                if (fb != FastBuiltin::none) {
+                    meta.call_targets[i].builtin = fb;
+                } else if (const auto it = heterogeneous_find(script_names, fn_name); it != script_names.end()) {
+                    meta.call_targets[i].script_code = it->second;
+                }
+            }
+        }
+        return &meta;
+    }
     struct VmScratch {
         VariableStore locals;
         struct VariableCacheEntry {
@@ -1178,6 +1320,7 @@ struct GameSession::Impl {
         std::vector<std::uint8_t> stream_window;
         std::size_t stream_window_offset = 0;
         std::vector<Instruction> stream_cache;
+        std::vector<std::uint64_t> jit_stack;
 #endif
     };
     std::deque<VmScratch> vm_scratch;
@@ -1799,7 +1942,7 @@ struct GameSession::Impl {
             return;
         auto &values = found->second.values;
         values.clear();
-        if (const auto *array = std::get_if<ArrayPtr>(&args[1]); array && *array) {
+        if (const auto array = value_get_if<ArrayPtr>(&args[1]); array && *array) {
             const int offset = args.size() > 2 ? std::max(number(args[2]), 0) : 0;
             const auto row_length = (*array)->row_lengths.find(0);
             const int length =
@@ -3498,6 +3641,369 @@ struct GameSession::Impl {
         std::cout << "Entered room " << id << ": " << room.name << " (" << instances.size() << " instances)"
                   << std::endl;
     }
+#if REGML_DSI
+    static int jit_as_int(const Value &v) {
+        return v.is_int32() ? v.as_int32() : static_cast<int>(value_number(v));
+    }
+    static void jit_push_val(DsiJitState *st, Value v) noexcept {
+        if (st->sp >= st->sp_limit) {
+            st->had_error = 1;
+            return;
+        }
+        new (st->sp++) Value(std::move(v));
+    }
+    static Value jit_pop_val(DsiJitState *st) noexcept {
+        if (st->sp <= st->sp_base) {
+            st->had_error = 1;
+            return Value(std::monostate{});
+        }
+        Value *slot = reinterpret_cast<Value *>(--st->sp);
+        Value v = std::move(*slot);
+        slot->~Value();
+        return v;
+    }
+    static void jit_retain_u32(std::uint32_t lo, std::uint32_t hi) noexcept {
+        Value::retain_raw_bits((static_cast<std::uint64_t>(hi) << 32) | lo);
+    }
+    static void jit_release_u32(std::uint32_t lo, std::uint32_t hi) noexcept {
+        Value::release_raw_bits((static_cast<std::uint64_t>(hi) << 32) | lo);
+    }
+    static void jit_push_str(DsiJitState *st, std::uint32_t ref_val) {
+        auto *impl = static_cast<Impl *>(st->impl);
+        jit_push_val(st, PackageString{impl->package.string_at(ref_val)});
+    }
+    static std::uint32_t jit_truthy(DsiJitState *st) noexcept {
+        const Value v = jit_pop_val(st);
+        return value_truthy(v) ? 1U : 0U;
+    }
+    static Value jit_var_access(DsiJitState *st,
+                                const Instruction &ins,
+                                bool writing,
+                                const Value &write_val = std::monostate{}) {
+        auto *impl = static_cast<Impl *>(st->impl);
+        auto &scratch = *static_cast<VmScratch *>(st->scratch);
+        auto &locals = scratch.locals;
+        const auto &self = *static_cast<const InstancePtr *>(st->self);
+        const auto &other = *static_cast<const InstancePtr *>(st->other);
+        const auto &struct_self = *static_cast<const StructPtr *>(st->struct_self);
+        const auto id = static_cast<std::size_t>(ins.symbol_id);
+        const auto kind = (ins.reference_value() >> 24) & 0xf8;
+        const int encoded_scope = regml::bit_cast<std::int16_t>(static_cast<std::uint16_t>(ins.word));
+        const bool side_effect =
+            ins.symbol_id != Instruction::no_symbol &&
+            (writing ? impl->linked.variables[id].write_side_effect : impl->linked.variables[id].read_side_effect);
+        if (ins.symbol_id != Instruction::no_symbol && !side_effect && kind == 0xa0) {
+            auto &cached = scratch.variable_cache[id & 255U];
+            if (cached.generation == st->var_gen && cached.symbol == id && cached.value) {
+                if (encoded_scope == -7 && cached.store == &locals) {
+                    if (writing) {
+                        *cached.value = write_val;
+                        return write_val;
+                    }
+                    return *cached.value;
+                }
+                if (!struct_self && self && (encoded_scope == -1 || encoded_scope == -6)) {
+                    if (cached.store == &self->vars && cached.engine_size == impl->engine.size()) {
+                        if (writing) {
+                            *cached.value = write_val;
+                            impl->note_instance_geometry_write(&self->vars, impl->linked.variables[id].name);
+                            return write_val;
+                        }
+                        return *cached.value;
+                    }
+                    if (cached.store == &impl->engine) {
+                        if (writing) {
+                            *cached.value = write_val;
+                            return write_val;
+                        }
+                        return *cached.value;
+                    }
+                }
+                if (encoded_scope == -5 && cached.store == &impl->globals) {
+                    if (writing) {
+                        *cached.value = write_val;
+                        return write_val;
+                    }
+                    return *cached.value;
+                }
+            }
+        }
+        const auto &symbol = impl->linked.variables[id];
+        std::string indexed_name;
+        std::string_view name = symbol.name;
+        int scope = encoded_scope;
+        int array_index = -1;
+        StructPtr explicit_struct;
+        if (kind == 0 || kind == 0x10 || kind == 0x90) {
+            array_index = jit_as_int(jit_pop_val(st));
+            if (array_index < 0 || array_index >= 32000 * 32000) {
+                st->had_error = 1;
+                return std::monostate{};
+            }
+            scope = jit_as_int(jit_pop_val(st));
+            indexed_name = std::string(symbol.name) + "[" + std::to_string(array_index) + "]";
+            name = indexed_name;
+        } else if (kind == 0x80) {
+            scope = jit_as_int(jit_pop_val(st));
+        } else if (kind == 0xe0) {
+            scope = static_cast<int>(static_cast<std::uint16_t>(ins.word)) + 100000;
+        }
+        if (!writing && ins.opcode() == Opcode::push_builtin && name == "infinity")
+            return std::numeric_limits<double>::infinity();
+        if (scope == -9) {
+            const auto receiver = jit_pop_val(st);
+            if (const auto object = value_get_if<StructPtr>(&receiver))
+                explicit_struct = *object;
+            else if (const auto callable = value_get_if<CallablePtr>(&receiver); callable && *callable) {
+                if (!(*callable)->properties)
+                    (*callable)->properties = make_struct();
+                explicit_struct = (*callable)->properties;
+            } else {
+                scope = jit_as_int(receiver);
+            }
+        }
+        VariableStore *store = nullptr;
+        const bool struct_scope = scope == -1 || scope == -6;
+        const bool struct_store = explicit_struct || (struct_self && struct_scope);
+        const bool static_store = scope == -16;
+        if (explicit_struct) {
+            store = &explicit_struct->variables;
+        } else if (struct_store) {
+            store = &struct_self->variables;
+        } else if (static_store) {
+            auto &sp = impl->static_structs[st->code];
+            if (!sp)
+                sp = make_struct();
+            store = &sp->variables;
+        } else if (scope == -7) {
+            store = &locals;
+        } else if (scope == -5) {
+            store = &impl->globals;
+        } else if (auto *target = impl->first_target_for_variable(scope, self, other)) {
+            store = &target->vars;
+        }
+        if (!store) {
+            if (!writing)
+                return std::int32_t{0};
+            return write_val;
+        }
+        if (array_index >= 0) {
+            auto base = store->find(symbol.name);
+            if (writing && base == store->end())
+                base = store->emplace(symbol.name, ArrayPtr(new ArrayValue)).first;
+            if (base != store->end()) {
+                auto array = value_get_if<ArrayPtr>(&base->second);
+                if (writing && (!array || !*array)) {
+                    base->second = ArrayPtr(new ArrayValue);
+                    array = value_get_if<ArrayPtr>(&base->second);
+                }
+                if (array && *array) {
+                    const int row = array_index / 32000, col = array_index % 32000;
+                    if (writing) {
+                        if (array->use_count() > 2) {
+                            base->second = ArrayPtr(new ArrayValue(**array));
+                            array = value_get_if<ArrayPtr>(&base->second);
+                        }
+                        (*array)->elements[array_index] = write_val;
+                        auto &length = (*array)->row_lengths[row];
+                        length = std::max<std::int32_t>(length, static_cast<std::int32_t>(col + 1));
+                        return write_val;
+                    }
+                    const auto length = (*array)->row_lengths.find(row);
+                    if (length == (*array)->row_lengths.end() || col >= length->second)
+                        return std::monostate{};
+                    const auto *element = (*array)->elements.find(array_index);
+                    return element ? *element : Value{std::monostate{}};
+                }
+            }
+        }
+        if (writing) {
+            if (store == &self->vars && symbol.write_side_effect) {
+                if (symbol.name == "depth") {
+                    self->manual_depth = true;
+                } else if (symbol.name == "layer") {
+                    self->manual_depth = false;
+                }
+            }
+            const auto [it, _] = store->insert_or_assign(name, write_val);
+            if (store == &self->vars)
+                impl->note_instance_geometry_write(store, symbol.name);
+            if (!side_effect && kind == 0xa0 && (store == &locals || store == &self->vars || store == &impl->globals)) {
+                scratch.variable_cache[id & 255U] = {
+                    store, &it->second, static_cast<std::uint32_t>(id), st->var_gen,
+                    static_cast<std::uint32_t>(impl->engine.size())};
+            }
+            return write_val;
+        }
+        if (store == &locals && !locals.contains(name) && name == "argument_count")
+            return std::int32_t{0};
+        if (auto it = store->find(name); it != store->end()) {
+            if (!side_effect && kind == 0xa0 && (store == &locals || store == &self->vars || store == &impl->globals)) {
+                scratch.variable_cache[id & 255U] = {
+                    store, &it->second, static_cast<std::uint32_t>(id), st->var_gen,
+                    static_cast<std::uint32_t>(impl->engine.size())};
+            }
+            return it->second;
+        }
+        if (store == &self->vars) {
+            if (auto eit = impl->engine.find(name); eit != impl->engine.end()) {
+                if (!side_effect && kind == 0xa0) {
+                    scratch.variable_cache[id & 255U] = {
+                        &impl->engine, &eit->second, static_cast<std::uint32_t>(id), st->var_gen,
+                        static_cast<std::uint32_t>(impl->engine.size())};
+                }
+                return eit->second;
+            }
+        }
+        return std::int32_t{0};
+    }
+    static void jit_var_read(DsiJitState *st, std::uint32_t instr_idx) {
+        const auto &ins = st->program->instructions[instr_idx];
+        jit_push_val(st, jit_var_access(st, ins, false));
+    }
+    static void jit_var_write(DsiJitState *st, std::uint32_t instr_idx) {
+        const auto &ins = st->program->instructions[instr_idx];
+        if (ins.type1 != DataType::variable) {
+            const Value v = jit_pop_val(st);
+            jit_var_access(st, ins, true, v);
+            return;
+        }
+        const auto kind = (ins.reference_value() >> 24) & 0xf8;
+        if (kind == 0xa0) {
+            const Value v = jit_pop_val(st);
+            jit_var_access(st, ins, true, v);
+            return;
+        }
+        std::array<Value, 3> addr;
+        std::size_t ac = 0;
+        auto *impl = static_cast<Impl *>(st->impl);
+        if (kind == 0) {
+            addr[1] = jit_pop_val(st);
+            addr[0] = jit_pop_val(st);
+            ac = 2;
+            if (jit_as_int(addr[0]) == -9)
+                addr[ac++] = jit_pop_val(st);
+        } else if (kind == 0x80) {
+            addr[0] = jit_pop_val(st);
+            ac = 1;
+            if (jit_as_int(addr[0]) == -9)
+                addr[ac++] = jit_pop_val(st);
+        }
+        const Value v = jit_pop_val(st);
+        if (kind == 0x80) {
+            if (ac == 2) jit_push_val(st, std::move(addr[1]));
+            if (ac > 0) jit_push_val(st, std::move(addr[0]));
+        } else if (kind == 0) {
+            if (ac == 3) jit_push_val(st, std::move(addr[2]));
+            if (ac > 1) jit_push_val(st, std::move(addr[0]));
+            if (ac > 0) jit_push_val(st, std::move(addr[1]));
+        }
+        jit_var_access(st, ins, true, v);
+    }
+    static void jit_binop(DsiJitState *st, std::uint32_t instr_idx) {
+        auto *impl = static_cast<Impl *>(st->impl);
+        const auto &ins = st->program->instructions[instr_idx];
+        const auto op = ins.opcode();
+        const Value right = jit_pop_val(st);
+        const Value left = jit_pop_val(st);
+        if (op == Opcode::cmp && (value_holds<std::monostate>(left) || value_holds<std::monostate>(right))) {
+            const bool eq = value_holds<std::monostate>(left) && value_holds<std::monostate>(right);
+            jit_push_val(st, ins.comparison() == 3 ? eq : ins.comparison() == 4 ? !eq : false);
+            return;
+        }
+        if (value_is_string(left) && value_is_string(right)) {
+            const auto a = value_string_view(left), b = value_string_view(right);
+            if (op == Opcode::add) {
+                std::string res;
+                res.reserve(a.size() + b.size());
+                res.append(a).append(b);
+                jit_push_val(st, std::move(res));
+            } else if (op == Opcode::cmp) {
+                const int c = a.compare(b);
+                jit_push_val(st, ins.comparison() == 1 ? c < 0 : ins.comparison() == 2 ? c <= 0
+                               : ins.comparison() == 3 ? c == 0 : ins.comparison() == 4 ? c != 0
+                               : ins.comparison() == 5 ? c >= 0 : c > 0);
+            }
+            return;
+        }
+        const double a = value_number(left), b = value_number(right);
+        if (op == Opcode::cmp) {
+            jit_push_val(st, compare_numbers(a, b, ins.comparison()));
+        } else if (op == Opcode::add) {
+            jit_push_val(st, a + b);
+        } else if (op == Opcode::sub) {
+            jit_push_val(st, a - b);
+        } else if (op == Opcode::mul) {
+            jit_push_val(st, a * b);
+        } else if (op == Opcode::div) {
+            jit_push_val(st, b == 0.0 ? 0.0 : a / b);
+        }
+        (void)impl;
+    }
+    static void jit_unop(DsiJitState *st, std::uint32_t instr_idx) {
+        const auto &ins = st->program->instructions[instr_idx];
+        const Value v = jit_pop_val(st);
+        if (ins.opcode() == Opcode::neg) {
+            jit_push_val(st, v.is_int32() ? Value(-v.as_int32()) : Value(-value_number(v)));
+        } else {
+            if (ins.type2() == DataType::boolean)
+                jit_push_val(st, !(value_number(v) > 0.5));
+            else
+                jit_push_val(st, static_cast<std::int32_t>(~jit_as_int(v)));
+        }
+    }
+    static void jit_conv(DsiJitState *st, std::uint32_t instr_idx) {
+        const auto &ins = st->program->instructions[instr_idx];
+        const Value v = jit_pop_val(st);
+        if (ins.type2() == DataType::int32)
+            jit_push_val(st, static_cast<std::int32_t>(jit_as_int(v)));
+        else if (ins.type2() == DataType::real)
+            jit_push_val(st, value_number(v));
+        else if (ins.type2() == DataType::boolean)
+            jit_push_val(st, value_truthy(v));
+        else
+            jit_push_val(st, v);
+    }
+    static void jit_call(DsiJitState *st, std::uint32_t instr_idx) {
+        auto *impl = static_cast<Impl *>(st->impl);
+        const auto &ins = st->program->instructions[instr_idx];
+        const auto count = static_cast<std::size_t>(ins.word & 0xffff);
+        const auto &self = *static_cast<const InstancePtr *>(st->self);
+        const auto &other = *static_cast<const InstancePtr *>(st->other);
+        const auto &struct_self = *static_cast<const StructPtr *>(st->struct_self);
+        std::array<Value, 16> fast_args;
+        std::vector<Value> big_args;
+        std::span<Value> args_span;
+        if (count <= fast_args.size()) {
+            for (std::size_t i = 0; i < count; ++i)
+                fast_args[i] = jit_pop_val(st);
+            args_span = std::span<Value>(fast_args.data(), count);
+        } else {
+            big_args.reserve(count);
+            for (std::size_t i = 0; i < count; ++i)
+                big_args.push_back(jit_pop_val(st));
+            args_span = big_args;
+        }
+        const auto *meta = static_cast<const ProgramExecMeta *>(st->exec_meta);
+        Value result;
+        if (meta) {
+            const auto &ct = meta->call_targets[instr_idx];
+            if (ct.script_code >= 0) {
+                result = impl->execute(ct.script_code, self, args_span, other, struct_self);
+                jit_push_val(st, std::move(result));
+                return;
+            }
+            if (ct.builtin != FastBuiltin::none && !impl->profile_tick_timing) {
+                result = impl->call_fast_builtin(ct.builtin, args_span, self);
+                jit_push_val(st, std::move(result));
+                return;
+            }
+        }
+        const auto &name = impl->linked.functions.at(static_cast<std::size_t>(ins.symbol_id)).name;
+        result = impl->call(name, args_span, self, other, struct_self);
+        jit_push_val(st, std::move(result));
+    }
+#endif
     Value execute(int code,
                   InstancePtr self,
                   std::span<const Value> arguments,
@@ -3591,11 +4097,11 @@ struct GameSession::Impl {
                         instruction.arguments[1] < function.constants.size()) {
                         const auto &constant = function.constants[instruction.arguments[1]];
                         text += " const-kind=" + std::to_string(static_cast<unsigned>(constant.kind));
-                        if (const auto *constant_text = std::get_if<std::string>(&constant.value))
+                        if (const auto *constant_text = value_get_if<std::string>(&constant.value))
                             text += ":" + *constant_text;
-                        if (const auto *constant_number = std::get_if<std::int32_t>(&constant.value))
+                        if (const auto constant_number = value_get_if<std::int32_t>(&constant.value))
                             text += ":" + std::to_string(*constant_number);
-                        if (const auto *constant_real = std::get_if<double>(&constant.value))
+                        if (const auto constant_real = value_get_if<double>(&constant.value))
                             text += ":" + std::to_string(*constant_real);
                     }
                     if (instruction.opcode == 0 && instruction.arguments.size() >= 3 &&
@@ -3615,14 +4121,14 @@ struct GameSession::Impl {
                         recent_gmrt_instructions.erase(recent_gmrt_instructions.begin());
                 };
             auto instance_for_value = [&](const Value &value) -> InstancePtr {
-                const auto *handle = std::get_if<StructPtr>(&value);
+                const auto handle = value_get_if<StructPtr>(&value);
                 if (!handle || !*handle)
                     return {};
                 const auto found = gmrt_instance_values.find(handle->get());
                 return found == gmrt_instance_values.end() ? InstancePtr{} : found->second;
             };
             auto struct_for_value = [&](const Value &value) -> StructPtr {
-                const auto *structure = std::get_if<StructPtr>(&value);
+                const auto structure = value_get_if<StructPtr>(&value);
                 if (!structure || !*structure || structure->get() == gmrt_global_value.get() ||
                     gmrt_instance_values.contains(structure->get()))
                     return {};
@@ -3757,10 +4263,10 @@ struct GameSession::Impl {
             };
             context.resolve_global = [&](std::string_view name) -> Value {
                 auto value = resolve_gmrt_global(name);
-                return std::holds_alternative<std::monostate>(value) ? Value{std::string(name)} : value;
+                return value_holds<std::monostate>(value) ? Value{std::string(name)} : value;
             };
             context.get_property = [&](const Value &object, std::string_view name) -> Value {
-                if (const auto *function = std::get_if<std::string>(&object);
+                if (const auto *function = value_get_if<std::string>(&object);
                     function && gmrt_functions.contains(*function)) {
                     const auto properties = gmrt_function_properties.find(*function);
                     if (properties == gmrt_function_properties.end())
@@ -3769,7 +4275,7 @@ struct GameSession::Impl {
                     return property == properties->second->variables.end() ? Value(std::monostate{})
                                                                            : property->second;
                 }
-                if (const auto *structure = std::get_if<StructPtr>(&object); structure && *structure) {
+                if (const auto structure = value_get_if<StructPtr>(&object); structure && *structure) {
                     if (structure->get() == gmrt_global_value.get()) {
                         if (const auto found = globals.find(name); found != globals.end())
                             return found->second;
@@ -3788,14 +4294,14 @@ struct GameSession::Impl {
                         return value;
                     }
                 }
-                if (const auto *structure = std::get_if<StructPtr>(&object); structure && *structure) {
+                if (const auto structure = value_get_if<StructPtr>(&object); structure && *structure) {
                     const auto found = (*structure)->variables.find(name);
                     return found == (*structure)->variables.end() ? Value(std::monostate{}) : found->second;
                 }
                 return std::monostate{};
             };
             context.set_property = [&](const Value &object, std::string_view name, const Value &value) {
-                if (const auto *function = std::get_if<std::string>(&object);
+                if (const auto *function = value_get_if<std::string>(&object);
                     function && gmrt_functions.contains(*function)) {
                     auto &properties = gmrt_function_properties[*function];
                     if (!properties)
@@ -3803,7 +4309,7 @@ struct GameSession::Impl {
                     properties->variables[name] = value;
                     return;
                 }
-                if (const auto *structure = std::get_if<StructPtr>(&object); structure && *structure) {
+                if (const auto structure = value_get_if<StructPtr>(&object); structure && *structure) {
                     if (structure->get() == gmrt_global_value.get()) {
                         globals[name] = value;
                         gmrt_global_value->variables[name] = value;
@@ -3957,6 +4463,7 @@ struct GameSession::Impl {
         } else if (pc >= program.byte_length) {
             throw Error(ErrorKind::vm, "code entry is out of range", program.origin + pc);
         }
+        const auto *exec_meta = streamed ? nullptr : ensure_program_exec_meta(code, program);
         if (scratch.branch_cache_code != static_cast<std::size_t>(code)) {
             scratch.branch_cache.fill(VmScratch::BranchCacheEntry{});
             scratch.branch_cache_code = static_cast<std::size_t>(code);
@@ -4009,6 +4516,63 @@ struct GameSession::Impl {
             std::size_t &executed;
             ~InstructionCountGuard() { total += executed; }
         } instruction_count_guard{instruction_count, executed_in_code};
+#if REGML_DSI
+        if (!streamed && instruction_index == 0) {
+            static const DsiJitHelpers kJitHelpers = {
+                &Impl::jit_var_read,
+                &Impl::jit_var_write,
+                &Impl::jit_push_str,
+                &Impl::jit_binop,
+                &Impl::jit_unop,
+                &Impl::jit_conv,
+                &Impl::jit_call,
+                &Impl::jit_truthy,
+                &Impl::jit_retain_u32,
+                &Impl::jit_release_u32,
+            };
+            static int jit_try_count = 0;
+            if (jit_try_count < 8) {
+                ++jit_try_count;
+                std::printf("JIT try code=%d n=%zu\n", code, program.instructions.size());
+                std::fflush(stdout);
+                for (int v = 0; v < 90; ++v)
+                    swiWaitForVBlank();
+            }
+            if (const auto jit_fn = dsi_jit_compile(code, program, kJitHelpers)) {
+                static int jit_dbg_count = 0;
+                if (jit_dbg_count < 8) {
+                    std::printf("JIT enter code=%d fn=%p\n", code, reinterpret_cast<const void *>(jit_fn));
+                    std::fflush(stdout);
+                }
+                if (scratch.jit_stack.size() < 512)
+                    scratch.jit_stack.resize(512);
+                DsiJitState st;
+                st.sp = scratch.jit_stack.data();
+                st.sp_base = scratch.jit_stack.data();
+                st.sp_limit = scratch.jit_stack.data() + scratch.jit_stack.size();
+                st.impl = this;
+                st.self = &self;
+                st.other = &other;
+                st.struct_self = &struct_self;
+                st.scratch = &scratch;
+                st.program = &program;
+                st.exec_meta = exec_meta;
+                st.var_gen = variable_cache_generation;
+                st.code = code;
+                const int ok = jit_fn(&st);
+                if (jit_dbg_count < 3) {
+                    ++jit_dbg_count;
+                    std::printf("JIT exit code=%d ok=%d err=%lu\n", code, ok, static_cast<unsigned long>(st.had_error));
+                    std::fflush(stdout);
+                }
+                for (auto *p = st.sp_base; p < st.sp; ++p)
+                    Value::release_raw_bits(*p);
+                if (ok && !st.had_error)
+                    return Value::from_raw_bits(st.ret_bits);
+                throw Error(ErrorKind::vm, "DSi JIT runtime error", program.origin + pc);
+            }
+        }
+#endif
         std::size_t last_instruction_pc = pc;
         try {
             while (pc < program.byte_length) {
@@ -4041,44 +4605,7 @@ struct GameSession::Impl {
                         " code=" + std::string(package.code_name(static_cast<std::size_t>(code))) +
                         " pc=" + std::to_string(pc) + " opcode=" + std::string(opcode_name(opcode)));
 #endif
-                current_stack_type =
-                    opcode == Opcode::call || opcode == Opcode::call_v || opcode == Opcode::extended
-                        ? DataType::variable
-                        : ins.type1;
-                if (opcode == Opcode::cmp) {
-                    current_stack_type = DataType::boolean;
-                } else if (opcode == Opcode::neg || opcode == Opcode::bit_not) {
-                    current_stack_type = ins.type2();
-                } else if (opcode == Opcode::add || opcode == Opcode::sub || opcode == Opcode::mul ||
-                           opcode == Opcode::div || opcode == Opcode::rem || opcode == Opcode::mod) {
-                    const auto right_type = ins.type1;
-                    const auto left_type = ins.type2();
-                    if (right_type == DataType::variable || left_type == DataType::variable)
-                        current_stack_type = DataType::variable;
-                    else if (opcode == Opcode::add && right_type == DataType::string &&
-                             left_type == DataType::string)
-                        current_stack_type = DataType::string;
-                    else if (right_type == DataType::real || left_type == DataType::real)
-                        current_stack_type = DataType::real;
-                    else if (right_type == DataType::float32 || left_type == DataType::float32)
-                        current_stack_type = DataType::float32;
-                    else if (right_type == DataType::int64 || left_type == DataType::int64)
-                        current_stack_type = DataType::int64;
-                    else if (right_type == DataType::boolean && left_type == DataType::boolean)
-                        current_stack_type = DataType::boolean;
-                    else
-                        current_stack_type = DataType::int32;
-                } else if (opcode == Opcode::bit_and || opcode == Opcode::bit_or ||
-                           opcode == Opcode::bit_xor || opcode == Opcode::shl || opcode == Opcode::shr) {
-                    const auto right_type = ins.type1;
-                    const auto left_type = ins.type2();
-                    if (right_type == DataType::variable || left_type == DataType::variable)
-                        current_stack_type = DataType::variable;
-                    else if (right_type == DataType::boolean && left_type == DataType::boolean)
-                        current_stack_type = DataType::boolean;
-                    else
-                        current_stack_type = DataType::int32;
-                }
+                current_stack_type = exec_meta ? exec_meta->stack_types[instruction_index] : compute_stack_type(ins);
                 std::size_t next = pc + ins.size;
                 auto variable = [&](bool writing, const Value &value = std::monostate{}) -> Value {
                     const auto id = static_cast<std::size_t>(ins.symbol_id);
@@ -4087,10 +4614,7 @@ struct GameSession::Impl {
                         regml::bit_cast<std::int16_t>(static_cast<std::uint16_t>(ins.word));
                     const bool side_effect_variable =
                         ins.symbol_id != Instruction::no_symbol &&
-                        (linked.variables[id].name == "depth" || linked.variables[id].name == "layer" ||
-                         (writing &&
-                          (linked.variables[id].name == "speed" || linked.variables[id].name == "direction" ||
-                           linked.variables[id].name == "hspeed" || linked.variables[id].name == "vspeed")));
+                        (writing ? linked.variables[id].write_side_effect : linked.variables[id].read_side_effect);
                     if (ins.symbol_id != Instruction::no_symbol && !side_effect_variable && kind == 0xa0) {
                         auto &cached = scratch.variable_cache[id & 255U];
                         if (cached.generation == variable_cache_generation && cached.symbol == id &&
@@ -4154,9 +4678,9 @@ struct GameSession::Impl {
                         return std::numeric_limits<double>::infinity();
                     if (scope == -9) {
                         const auto receiver = pop();
-                        if (const auto *object = std::get_if<StructPtr>(&receiver))
+                        if (const auto object = value_get_if<StructPtr>(&receiver))
                             explicit_struct = *object;
-                        else if (const auto *callable = std::get_if<CallablePtr>(&receiver);
+                        else if (const auto callable = value_get_if<CallablePtr>(&receiver);
                                  callable && *callable) {
                             if (!(*callable)->properties)
                                 (*callable)->properties = make_struct();
@@ -4267,21 +4791,23 @@ struct GameSession::Impl {
                                     return std::monostate{};
                                 base = store->emplace(symbol.name, ArrayPtr(new ArrayValue)).first;
                             }
-                            auto *array = std::get_if<ArrayPtr>(&base->second);
+                            auto array = value_get_if<ArrayPtr>(&base->second);
                             if ((writing || kind == 0x90) && (!array || !*array)) {
                                 base->second = ArrayPtr(new ArrayValue);
-                                array = std::get_if<ArrayPtr>(&base->second);
+                                array = value_get_if<ArrayPtr>(&base->second);
                             }
                             if (!array || !*array)
                                 throw Error(ErrorKind::vm,
                                             "indexed variable is not an array: " + std::string(symbol.name));
                             const int row = array_index / 32000, col = array_index % 32000;
                             if (kind == 0x90) {
-                                if (array->use_count() > 1)
-                                    *array = ArrayPtr(new ArrayValue(**array));
+                                if (array->use_count() > 2) {
+                                    base->second = ArrayPtr(new ArrayValue(**array));
+                                    array = value_get_if<ArrayPtr>(&base->second);
+                                }
                                 auto *element = (*array)->elements.find(array_index);
-                                if (!element || !std::holds_alternative<ArrayPtr>(*element) ||
-                                    !std::get<ArrayPtr>(*element)) {
+                                if (!element || !value_holds<ArrayPtr>(*element) ||
+                                    !value_get<ArrayPtr>(*element)) {
                                     (*array)->elements[array_index] = ArrayPtr(new ArrayValue);
                                     auto &length = (*array)->row_lengths[row];
                                     length =
@@ -4290,8 +4816,10 @@ struct GameSession::Impl {
                                 return (*array)->elements.at(array_index);
                             }
                             if (writing) {
-                                if (array->use_count() > 1)
-                                    *array = ArrayPtr(new ArrayValue(**array));
+                                if (array->use_count() > 2) {
+                                    base->second = ArrayPtr(new ArrayValue(**array));
+                                    array = value_get_if<ArrayPtr>(&base->second);
+                                }
                                 if ((*array)->elements.size() >= 1'000'000)
                                     throw Error(ErrorKind::vm, "array element limit reached");
                                 (*array)->elements[array_index] = value;
@@ -4587,10 +5115,10 @@ struct GameSession::Impl {
                 case Opcode::shl:
                 case Opcode::shr: {
                     const auto right = pop(), left = pop();
-                    if (opcode == Opcode::cmp && (std::holds_alternative<std::monostate>(left) ||
-                                                  std::holds_alternative<std::monostate>(right))) {
-                        const bool equal = std::holds_alternative<std::monostate>(left) &&
-                                           std::holds_alternative<std::monostate>(right);
+                    if (opcode == Opcode::cmp && (value_holds<std::monostate>(left) ||
+                                                  value_holds<std::monostate>(right))) {
+                        const bool equal = value_holds<std::monostate>(left) &&
+                                           value_holds<std::monostate>(right);
                         if (ins.comparison() == 3)
                             push(equal);
                         else if (ins.comparison() == 4)
@@ -4623,9 +5151,9 @@ struct GameSession::Impl {
                     }
                     if (opcode == Opcode::cmp && (value_is_string(left) || value_is_string(right))) {
                         const auto is_numeric = [](const Value &value) {
-                            return std::holds_alternative<std::int32_t>(value) ||
-                                   std::holds_alternative<double>(value) ||
-                                   std::holds_alternative<bool>(value);
+                            return value_holds<std::int32_t>(value) ||
+                                   value_holds<double>(value) ||
+                                   value_holds<bool>(value);
                         };
                         auto try_parse_real = [](std::string_view sv, double &out) noexcept -> bool {
                             while (!sv.empty() &&
@@ -4657,25 +5185,25 @@ struct GameSession::Impl {
                     }
                     if (opcode == Opcode::cmp && (ins.comparison() == 3 || ins.comparison() == 4)) {
                         const auto is_numeric = [](const Value &value) {
-                            return std::holds_alternative<std::int32_t>(value) ||
-                                   std::holds_alternative<double>(value) ||
-                                   std::holds_alternative<bool>(value);
+                            return value_holds<std::int32_t>(value) ||
+                                   value_holds<double>(value) ||
+                                   value_holds<bool>(value);
                         };
                         bool equal = false;
                         if (is_numeric(left) && is_numeric(right)) {
                             equal = compare_numbers(value_number(left), value_number(right), 3,
                                                     comparison_epsilon);
-                        } else if (const auto *array_left = std::get_if<ArrayPtr>(&left)) {
-                            if (const auto *array_right = std::get_if<ArrayPtr>(&right))
+                        } else if (const auto array_left = value_get_if<ArrayPtr>(&left)) {
+                            if (const auto array_right = value_get_if<ArrayPtr>(&right))
                                 equal = array_left->get() == array_right->get();
-                        } else if (const auto *function_left = std::get_if<FunctionReference>(&left)) {
-                            if (const auto *function_right = std::get_if<FunctionReference>(&right))
+                        } else if (const auto function_left = value_get_if<FunctionReference>(&left)) {
+                            if (const auto function_right = value_get_if<FunctionReference>(&right))
                                 equal = function_left->symbol_id == function_right->symbol_id;
-                        } else if (const auto *callable_left = std::get_if<CallablePtr>(&left)) {
-                            if (const auto *callable_right = std::get_if<CallablePtr>(&right))
+                        } else if (const auto callable_left = value_get_if<CallablePtr>(&left)) {
+                            if (const auto callable_right = value_get_if<CallablePtr>(&right))
                                 equal = callable_left->get() == callable_right->get();
-                        } else if (const auto *struct_left = std::get_if<StructPtr>(&left)) {
-                            if (const auto *struct_right = std::get_if<StructPtr>(&right))
+                        } else if (const auto struct_left = value_get_if<StructPtr>(&left)) {
+                            if (const auto struct_right = value_get_if<StructPtr>(&right))
                                 equal = struct_left->get() == struct_right->get();
                         }
                         push(ins.comparison() == 3 ? equal : !equal);
@@ -4740,7 +5268,6 @@ struct GameSession::Impl {
                         push(static_cast<std::int32_t>(~number(pop())));
                     break;
                 case Opcode::call: {
-                    const auto &name = linked.functions.at(static_cast<std::size_t>(ins.symbol_id)).name;
                     const auto count = static_cast<std::size_t>(ins.word & 0xffff);
                     auto &args = scratch.arguments;
                     args.clear();
@@ -4749,7 +5276,24 @@ struct GameSession::Impl {
                     args.reserve(count);
                     for (std::size_t i = 0; i < count; ++i)
                         args.push_back(pop());
-                    auto result = call(name, args, self, other, struct_self);
+                    Value result;
+                    if (exec_meta) {
+                        const auto &ct = exec_meta->call_targets[instruction_index];
+                        if (ct.script_code >= 0) {
+                            result = execute(ct.script_code, self, args, other, struct_self);
+                            args.clear();
+                            push(std::move(result));
+                            break;
+                        }
+                        if (ct.builtin != FastBuiltin::none && !profile_tick_timing) {
+                            result = call_fast_builtin(ct.builtin, args, self);
+                            args.clear();
+                            push(std::move(result));
+                            break;
+                        }
+                    }
+                    const auto &name = linked.functions.at(static_cast<std::size_t>(ins.symbol_id)).name;
+                    result = call(name, args, self, other, struct_self);
                     args.clear();
                     push(std::move(result));
                     break;
@@ -4766,12 +5310,12 @@ struct GameSession::Impl {
                     for (std::size_t i = 0; i < count; ++i)
                         args.push_back(pop());
                     Value result;
-                    if (const auto *callable = std::get_if<CallablePtr>(&function)) {
+                    if (const auto callable = value_get_if<CallablePtr>(&function)) {
                         if (!*callable || !(*callable)->invoke)
                             throw Error(ErrorKind::vm, "CALLV received an empty callable",
                                         program.origin + pc);
                         if (!(*callable)->bound && (*callable)->symbol_id != Instruction::no_symbol) {
-                            if (const auto *object = std::get_if<StructPtr>(&receiver))
+                            if (const auto object = value_get_if<StructPtr>(&receiver))
                                 result =
                                     invoke_function((*callable)->symbol_id, args, {}, other, *object);
                             else
@@ -4782,8 +5326,8 @@ struct GameSession::Impl {
                             result =
                                 (*callable)->invoke(args, caller ? std::optional<int>{caller->id} : std::nullopt);
                         }
-                    } else if (const auto *reference = std::get_if<FunctionReference>(&function)) {
-                        if (const auto *object = std::get_if<StructPtr>(&receiver))
+                    } else if (const auto reference = value_get_if<FunctionReference>(&function)) {
+                        if (const auto object = value_get_if<StructPtr>(&receiver))
                             result = invoke_function(reference->symbol_id, args, {}, other, *object);
                         else
                             result = invoke_function(reference->symbol_id, args,
@@ -4801,13 +5345,30 @@ struct GameSession::Impl {
                 case Opcode::exit:
                     return std::int32_t{0};
                 case Opcode::branch:
+                    if (exec_meta) {
+                        const auto t = exec_meta->branch_targets[instruction_index];
+                        if (t != std::numeric_limits<std::uint32_t>::max()) {
+                            pc = ins.branch_target_value();
+                            instruction_index = t;
+                            continue;
+                        }
+                    }
                     next = ins.branch_target_value();
                     break;
                 case Opcode::branch_true:
                 case Opcode::branch_false: {
                     const bool condition = value_truthy(pop());
-                    if (condition == (opcode == Opcode::branch_true))
+                    if (condition == (opcode == Opcode::branch_true)) {
+                        if (exec_meta) {
+                            const auto t = exec_meta->branch_targets[instruction_index];
+                            if (t != std::numeric_limits<std::uint32_t>::max()) {
+                                pc = ins.branch_target_value();
+                                instruction_index = t;
+                                continue;
+                            }
+                        }
                         next = ins.branch_target_value();
+                    }
                     break;
                 }
                 case Opcode::push_env: {
@@ -4817,10 +5378,10 @@ struct GameSession::Impl {
                     bool target_is_struct = false;
                     if (scope == -9) {
                         Value target_value = pop();
-                        if (const auto *value = std::get_if<StructPtr>(&target_value)) {
+                        if (const auto value = value_get_if<StructPtr>(&target_value)) {
                             struct_target = *value;
                             target_is_struct = true;
-                        } else if (std::holds_alternative<std::monostate>(target_value)) {
+                        } else if (value_holds<std::monostate>(target_value)) {
                             // `with (undefined)` has no instances to visit. Several games use
                             // undefined as the empty value for an optional instance handle.
                             target = -4;
@@ -4992,7 +5553,7 @@ struct GameSession::Impl {
                     } else if (sub == -2 || sub == -4) {
                         const auto index = number(pop());
                         const auto array_value = pop();
-                        const auto *array = std::get_if<ArrayPtr>(&array_value);
+                        const auto array = value_get_if<ArrayPtr>(&array_value);
                         if (index < 0 || index >= 32000 * 32000)
                             throw Error(ErrorKind::vm, "invalid multi-dimensional array access");
                         if (!array || !*array) {
@@ -5006,8 +5567,8 @@ struct GameSession::Impl {
                         if (sub == -2) {
                             push(found ? *found : Value{std::monostate{}});
                         } else {
-                            if (!found || !std::holds_alternative<ArrayPtr>(*found) ||
-                                !std::get<ArrayPtr>(*found)) {
+                            if (!found || !value_holds<ArrayPtr>(*found) ||
+                                !value_get<ArrayPtr>(*found)) {
                                 (*array)->elements[index] = ArrayPtr(new ArrayValue);
                                 auto &length = (*array)->row_lengths[index / 32000];
                                 length = std::max<std::int32_t>(length,
@@ -5019,7 +5580,7 @@ struct GameSession::Impl {
                         const auto index = number(pop());
                         const auto array_value = pop();
                         const auto value = pop();
-                        const auto *array = std::get_if<ArrayPtr>(&array_value);
+                        const auto array = value_get_if<ArrayPtr>(&array_value);
                         if (!array || !*array || index < 0 || index >= 32000 * 32000)
                             throw Error(ErrorKind::vm, "invalid multi-dimensional array assignment");
                         (*array)->elements[index] = value;
@@ -5037,7 +5598,7 @@ struct GameSession::Impl {
                     } else if (sub == -10) {
                         const Value value = pop();
                         push(value);
-                        push(std::holds_alternative<std::monostate>(value));
+                        push(value_holds<std::monostate>(value));
                     } else
                         throw Error(ErrorKind::unsupported,
                                     "native extended opcode pending: " + std::to_string(sub));
@@ -5129,7 +5690,7 @@ struct GameSession::Impl {
     InstancePtr instance_for_value(const Value &value, InstancePtr self, InstancePtr other) {
         // A struct can be the receiver of a method call, but it is never an
         // instance id. Callers that need struct context handle it separately.
-        if (std::holds_alternative<StructPtr>(value))
+        if (value_holds<StructPtr>(value))
             return {};
         const auto id = static_cast<int>(value_number(value));
         if (id == -1)
@@ -5351,6 +5912,181 @@ struct GameSession::Impl {
                 triangle(vertices[begin], vertices[index], vertices[index + 1]);
         }
     }
+    inline Value call_fast_builtin(FastBuiltin id, std::span<const Value> args, const InstancePtr &self) {
+        auto n = [&](std::size_t i) -> double {
+            if (i >= args.size())
+                throw Error(ErrorKind::vm, "missing built-in argument");
+            const auto &arg = args[i];
+            if (const auto iv = value_get_if<std::int32_t>(&arg))
+                return static_cast<double>(*iv);
+            if (const auto dv = value_get_if<double>(&arg))
+                return *dv;
+            if (const auto bv = value_get_if<bool>(&arg))
+                return *bv ? 1.0 : 0.0;
+            return value_number(arg);
+        };
+        auto text_view = [&](std::size_t i, std::string &storage) -> std::string_view {
+            if (i >= args.size())
+                throw Error(ErrorKind::vm, "missing built-in argument");
+            if (value_is_string(args[i]))
+                return value_string_view(args[i]);
+            storage = value_text(args[i]);
+            return storage;
+        };
+        auto fast_canvas = [&]() -> Canvas & {
+            if (surface_target == 0)
+                return this->canvas;
+            while (surface_target != 0) {
+                const auto found = surfaces.find(surface_target);
+                if (found != surfaces.end())
+                    return found->second;
+                surface_target = surface_target_stack.empty() ? 0 : surface_target_stack.back();
+                if (!surface_target_stack.empty())
+                    surface_target_stack.pop_back();
+            }
+            return this->canvas;
+        };
+        auto avg_colors = [&](std::size_t first, std::size_t count) {
+            std::array<unsigned, 3> channels{};
+            for (std::size_t i = 0; i < count; ++i) {
+                const unsigned color = static_cast<unsigned>(n(first + i));
+                channels[0] += (color >> 16) & 255;
+                channels[1] += (color >> 8) & 255;
+                channels[2] += color & 255;
+            }
+            return ((channels[0] / count) << 16) | ((channels[1] / count) << 8) | (channels[2] / count);
+        };
+        switch (id) {
+        case FastBuiltin::draw_text: {
+            std::string storage;
+            assets.draw_text(fast_canvas(), draw_font, n(0), n(1), text_view(2, storage), draw_color,
+                             draw_alpha, halign, valign);
+            return std::monostate{};
+        }
+        case FastBuiltin::draw_text_color: {
+            const unsigned color = static_cast<unsigned>((n(3) + n(4) + n(5) + n(6)) / 4);
+            std::string storage;
+            assets.draw_text(fast_canvas(), draw_font, n(0), n(1), text_view(2, storage), color, n(7),
+                             halign, valign);
+            return std::monostate{};
+        }
+        case FastBuiltin::draw_text_transformed: {
+            std::string storage;
+            assets.draw_text(fast_canvas(), draw_font, n(0), n(1), text_view(2, storage), draw_color,
+                             draw_alpha, halign, valign, n(3), n(4), n(5));
+            return std::monostate{};
+        }
+        case FastBuiltin::draw_sprite: {
+            const auto f = n(1) < 0 ? value_number(self->vars.at("image_index")) : n(1);
+            assets.draw_sprite(fast_canvas(), static_cast<int>(n(0)), f, n(2), n(3), 1, 1, 0, 0xffffff,
+                               draw_alpha);
+            return std::monostate{};
+        }
+        case FastBuiltin::draw_sprite_ext:
+            assets.draw_sprite(fast_canvas(), static_cast<int>(n(0)),
+                               n(1) < 0 ? value_number(self->vars.at("image_index")) : n(1), n(2), n(3), n(4),
+                               n(5), n(6), static_cast<unsigned>(n(7)), n(8));
+            return std::monostate{};
+        case FastBuiltin::draw_self: {
+            const int sprite = static_cast<int>(value_number(self->vars.at("sprite_index")));
+            if (sprite >= 0)
+                assets.draw_sprite(fast_canvas(), sprite, value_number(self->vars.at("image_index")),
+                                   value_number(self->vars.at("x")), value_number(self->vars.at("y")),
+                                   value_number(self->vars.at("image_xscale")),
+                                   value_number(self->vars.at("image_yscale")),
+                                   value_number(self->vars.at("image_angle")),
+                                   static_cast<unsigned>(value_number(self->vars.at("image_blend"))),
+                                   value_number(self->vars.at("image_alpha")));
+            return std::monostate{};
+        }
+        case FastBuiltin::draw_set_color: {
+            const auto next_color = static_cast<unsigned>(n(0));
+            if (draw_color != next_color) {
+                draw_color = next_color;
+                fast_canvas().color(draw_color);
+            }
+            return std::monostate{};
+        }
+        case FastBuiltin::draw_set_alpha: {
+            const double next_alpha = n(0);
+            if (draw_alpha != next_alpha) {
+                draw_alpha = next_alpha;
+                fast_canvas().alpha(draw_alpha);
+            }
+            return std::monostate{};
+        }
+        case FastBuiltin::draw_set_font:
+            draw_font = static_cast<int>(n(0));
+            return std::monostate{};
+        case FastBuiltin::draw_rectangle:
+            assets.rectangle(fast_canvas(), n(0), n(1), n(2), n(3), n(4) != 0);
+            return std::monostate{};
+        case FastBuiltin::draw_rectangle_color:
+            draw_color = avg_colors(4, 4);
+            fast_canvas().color(draw_color);
+            assets.rectangle(fast_canvas(), n(0), n(1), n(2), n(3), n(8) != 0);
+            return std::monostate{};
+        case FastBuiltin::string_char_at: {
+            std::string tmp;
+            const auto str = text_view(0, tmp);
+            const int at = std::max(0, static_cast<int>(n(1)) - 1);
+            if (at < 0 || static_cast<std::size_t>(at) >= str.size())
+                return PackageString{std::string_view{}};
+            const unsigned char ch = static_cast<unsigned char>(str[static_cast<std::size_t>(at)]);
+            if (ch < 128) {
+                static constexpr std::array<char, 128> kAscii = [] {
+                    std::array<char, 128> table{};
+                    for (std::size_t i = 0; i < 128; ++i)
+                        table[i] = static_cast<char>(i);
+                    return table;
+                }();
+                return PackageString{std::string_view(&kAscii[ch], 1)};
+            }
+            return std::string(1, static_cast<char>(ch));
+        }
+        case FastBuiltin::string_length: {
+            std::string tmp;
+            return static_cast<double>(text_view(0, tmp).size());
+        }
+        case FastBuiltin::string_width: {
+            std::string tmp;
+            return assets.text_width(draw_font, text_view(0, tmp));
+        }
+        case FastBuiltin::string_height:
+            return assets.text_height(draw_font);
+        case FastBuiltin::ord: {
+            std::string tmp;
+            const auto str = text_view(0, tmp);
+            return static_cast<std::int32_t>(str.empty() ? 0 : static_cast<unsigned char>(str[0]));
+        }
+        case FastBuiltin::chr:
+            return std::string(1, static_cast<char>(static_cast<int>(n(0))));
+        case FastBuiltin::round:
+            if (!args.empty()) {
+                if (const auto iv = value_get_if<std::int32_t>(&args[0]))
+                    return *iv;
+            }
+            return std::nearbyint(n(0));
+        case FastBuiltin::floor:
+            if (!args.empty()) {
+                if (const auto iv = value_get_if<std::int32_t>(&args[0]))
+                    return *iv;
+            }
+            return std::floor(n(0));
+        case FastBuiltin::ceil:
+            if (!args.empty()) {
+                if (const auto iv = value_get_if<std::int32_t>(&args[0]))
+                    return *iv;
+            }
+            return std::ceil(n(0));
+        case FastBuiltin::ossafe_fill_rectangle:
+            assets.rectangle(fast_canvas(), n(0), n(1), n(2), n(3), false);
+            return std::monostate{};
+        case FastBuiltin::none:
+            break;
+        }
+        return std::monostate{};
+    }
     Value call(std::string_view name,
                std::span<const Value> args,
                InstancePtr self,
@@ -5406,11 +6142,11 @@ struct GameSession::Impl {
                             const auto scalar = [&](std::size_t index) {
                                 if (index >= arguments.size())
                                     return 0.0;
-                                if (const auto *value = std::get_if<std::int32_t>(&arguments[index]))
+                                if (const auto value = value_get_if<std::int32_t>(&arguments[index]))
                                     return static_cast<double>(*value);
-                                if (const auto *value = std::get_if<double>(&arguments[index]))
+                                if (const auto value = value_get_if<double>(&arguments[index]))
                                     return *value;
-                                if (const auto *value = std::get_if<bool>(&arguments[index]))
+                                if (const auto value = value_get_if<bool>(&arguments[index]))
                                     return *value ? 1.0 : 0.0;
                                 return 0.0;
                             };
@@ -5430,11 +6166,11 @@ struct GameSession::Impl {
                             const auto scalar = [&](std::size_t index) {
                                 if (index >= arguments.size())
                                     return 0.0;
-                                if (const auto *value = std::get_if<std::int32_t>(&arguments[index]))
+                                if (const auto value = value_get_if<std::int32_t>(&arguments[index]))
                                     return static_cast<double>(*value);
-                                if (const auto *value = std::get_if<double>(&arguments[index]))
+                                if (const auto value = value_get_if<double>(&arguments[index]))
                                     return *value;
-                                if (const auto *value = std::get_if<bool>(&arguments[index]))
+                                if (const auto value = value_get_if<bool>(&arguments[index]))
                                     return *value ? 1.0 : 0.0;
                                 return 0.0;
                             };
@@ -5466,17 +6202,17 @@ struct GameSession::Impl {
                             const auto scalar = [&](std::size_t index) {
                                 if (index >= arguments.size())
                                     return 0.0;
-                                if (const auto *value = std::get_if<std::int32_t>(&arguments[index]))
+                                if (const auto value = value_get_if<std::int32_t>(&arguments[index]))
                                     return static_cast<double>(*value);
-                                if (const auto *value = std::get_if<double>(&arguments[index]))
+                                if (const auto value = value_get_if<double>(&arguments[index]))
                                     return *value;
-                                if (const auto *value = std::get_if<bool>(&arguments[index]))
+                                if (const auto value = value_get_if<bool>(&arguments[index]))
                                     return *value ? 1.0 : 0.0;
                                 return 0.0;
                             };
                             std::size_t text_bytes = 0;
                             if (arguments.size() > 2) {
-                                if (const auto *value = std::get_if<std::string>(&arguments[2]))
+                                if (const auto *value = value_get_if<std::string>(&arguments[2]))
                                     text_bytes = value->size();
                             }
                             std::ostringstream details;
@@ -5507,10 +6243,10 @@ struct GameSession::Impl {
             if (i >= args.size())
                 throw Error(ErrorKind::vm, "missing built-in argument");
             const auto &argument = args[i];
-            if (std::holds_alternative<std::int32_t>(argument) || std::holds_alternative<double>(argument) ||
-                std::holds_alternative<bool>(argument))
+            if (value_holds<std::int32_t>(argument) || value_holds<double>(argument) ||
+                value_holds<bool>(argument))
                 return value_number(argument);
-            if (std::holds_alternative<std::monostate>(argument))
+            if (value_holds<std::monostate>(argument))
                 return 0.0;
             if (value_is_string(argument)) {
                 const std::string source(value_string_view(argument));
@@ -5524,7 +6260,7 @@ struct GameSession::Impl {
                                                    " to a number for " + std::string(name));
                 return converted;
             }
-            if (const auto *structure = std::get_if<StructPtr>(&argument); structure && *structure) {
+            if (const auto structure = value_get_if<StructPtr>(&argument); structure && *structure) {
                 if (const auto instance = gmrt_instance_values.find(structure->get());
                     instance != gmrt_instance_values.end() && instance->second && instance->second->alive)
                     return static_cast<double>(instance->second->id);
@@ -5842,6 +6578,18 @@ struct GameSession::Impl {
             return this->canvas;
         };
         configure_shader(current_canvas());
+        auto average_color_arguments = [&](std::size_t first, std::size_t count) {
+            std::array<unsigned, 3> channels{};
+            for (std::size_t i = 0; i < count; ++i) {
+                const unsigned color = static_cast<unsigned>(n(first + i));
+                channels[0] += (color >> 16) & 255;
+                channels[1] += (color >> 8) & 255;
+                channels[2] += color & 255;
+            }
+            return ((channels[0] / count) << 16) | ((channels[1] / count) << 8) | (channels[2] / count);
+        };
+        if (const auto fb = resolve_fast_builtin(name); fb != FastBuiltin::none)
+            return call_fast_builtin(fb, args, self);
         auto update_particles = [&](ParticleSystemState &system) {
             std::erase_if(system.particles, [&](ParticleState &particle) {
                 const auto type = particle_types.find(particle.type);
@@ -5964,7 +6712,7 @@ struct GameSession::Impl {
                 if (args.size() != 2 || !value_is_string(args[1]))
                     throw Error(ErrorKind::vm, "@@GML_HasOwnProperty@@ requires a value and property name");
                 const auto property_name = value_string_view(args[1]);
-                if (const auto *structure = std::get_if<StructPtr>(&args[0]); structure && *structure) {
+                if (const auto structure = value_get_if<StructPtr>(&args[0]); structure && *structure) {
                     if (structure->get() == gmrt_global_value.get())
                         return gmrt_global_value->variables.contains(property_name);
                     if (const auto instance = gmrt_instance_values.find(structure->get());
@@ -5972,10 +6720,10 @@ struct GameSession::Impl {
                         return instance->second->vars.contains(property_name);
                     return (*structure)->variables.contains(property_name);
                 }
-                if (const auto *callable = std::get_if<CallablePtr>(&args[0]); callable && *callable)
+                if (const auto callable = value_get_if<CallablePtr>(&args[0]); callable && *callable)
                     return (*callable)->properties &&
                            (*callable)->properties->variables.contains(property_name);
-                if (const auto *array = std::get_if<ArrayPtr>(&args[0]); array && *array) {
+                if (const auto array = value_get_if<ArrayPtr>(&args[0]); array && *array) {
                     const auto &elements = (*array)->elements;
                     if (property_name == "length")
                         return true;
@@ -5993,9 +6741,9 @@ struct GameSession::Impl {
                     throw Error(ErrorKind::vm, "method requires a receiver and function");
                 std::uint32_t symbol_id = Instruction::no_symbol;
                 CallablePtr existing_callable;
-                if (const auto *function = std::get_if<FunctionReference>(&args[1]))
+                if (const auto function = value_get_if<FunctionReference>(&args[1]))
                     symbol_id = function->symbol_id;
-                else if (const auto *callable = std::get_if<CallablePtr>(&args[1]); callable && *callable) {
+                else if (const auto callable = value_get_if<CallablePtr>(&args[1]); callable && *callable) {
                     existing_callable = *callable;
                     symbol_id = existing_callable->symbol_id;
                 }
@@ -6004,11 +6752,11 @@ struct GameSession::Impl {
                 InstancePtr target;
                 StructPtr target_struct;
                 bool bound = false;
-                if (const auto *value = std::get_if<StructPtr>(&args[0])) {
+                if (const auto value = value_get_if<StructPtr>(&args[0])) {
                     target_struct = *value;
                     bound = static_cast<bool>(target_struct);
-                } else if (std::holds_alternative<std::int32_t>(args[0])) {
-                    const std::int32_t scope_target = std::get<std::int32_t>(args[0]);
+                } else if (value_holds<std::int32_t>(args[0])) {
+                    const std::int32_t scope_target = value_get<std::int32_t>(args[0]);
                     if (scope_target == -16 || scope_target == -4) {
                         bound = false;
                     } else if (struct_self && scope_target == -1) {
@@ -6018,7 +6766,7 @@ struct GameSession::Impl {
                         target = instance_for_value(args[0], self, other);
                         bound = static_cast<bool>(target);
                     }
-                } else if (!std::holds_alternative<std::monostate>(args[0])) {
+                } else if (!value_holds<std::monostate>(args[0])) {
                     target = instance_for_value(args[0], self, other);
                     bound = static_cast<bool>(target);
                 }
@@ -6045,9 +6793,9 @@ struct GameSession::Impl {
                 if (args.empty())
                     throw Error(ErrorKind::vm, "@@NewGMLObject@@ requires a constructor");
                 std::uint32_t symbol_id = Instruction::no_symbol;
-                if (const auto *reference = std::get_if<FunctionReference>(&args[0]))
+                if (const auto reference = value_get_if<FunctionReference>(&args[0]))
                     symbol_id = reference->symbol_id;
-                else if (const auto *callable = std::get_if<CallablePtr>(&args[0]); callable && *callable)
+                else if (const auto callable = value_get_if<CallablePtr>(&args[0]); callable && *callable)
                     symbol_id = (*callable)->symbol_id;
                 if (symbol_id == Instruction::no_symbol)
                     throw Error(ErrorKind::unsupported, "@@NewGMLObject@@ requires a constructor function");
@@ -6095,7 +6843,7 @@ struct GameSession::Impl {
                     return std::int32_t{-1};
                 auto instance = instance_for_value(args[0], self, other);
                 if (!instance) {
-                    if (const auto *object = std::get_if<std::int32_t>(&args[0]);
+                    if (const auto object = value_get_if<std::int32_t>(&args[0]);
                         object && *object >= 0 && static_cast<std::size_t>(*object) < objects.size())
                         instance.reset(first_target(*object, self, other));
                 }
@@ -6110,9 +6858,9 @@ struct GameSession::Impl {
             if (name == "script_execute") {
                 if (args.empty())
                     throw Error(ErrorKind::vm, "script_execute requires a script or function");
-                if (const auto *function = std::get_if<FunctionReference>(&args[0]))
+                if (const auto function = value_get_if<FunctionReference>(&args[0]))
                     return invoke_function(function->symbol_id, args.subspan(1), self, other, struct_self);
-                if (const auto *callable = std::get_if<CallablePtr>(&args[0])) {
+                if (const auto callable = value_get_if<CallablePtr>(&args[0])) {
                     if (!*callable || !(*callable)->invoke)
                         throw Error(ErrorKind::vm, "script_execute received an empty callable");
                     if (!(*callable)->bound && (*callable)->symbol_id != Instruction::no_symbol)
@@ -6133,8 +6881,8 @@ struct GameSession::Impl {
                 const int unit = static_cast<int>(n(1));
                 if (unit != 0 && unit != 1)
                     throw Error(ErrorKind::vm, "call_later received an invalid time unit");
-                if (!std::holds_alternative<FunctionReference>(args[2]) &&
-                    !std::holds_alternative<CallablePtr>(args[2]))
+                if (!value_holds<FunctionReference>(args[2]) &&
+                    !value_holds<CallablePtr>(args[2]))
                     throw Error(ErrorKind::vm, "call_later callback must be a method or script function");
                 double room_speed = 30;
                 if (const auto speed = engine.find("room_speed"); speed != engine.end())
@@ -6413,19 +7161,19 @@ struct GameSession::Impl {
                 return n(0);
             }
             if (name == "is_method")
-                return !args.empty() && std::holds_alternative<CallablePtr>(args[0]) &&
-                       static_cast<bool>(std::get<CallablePtr>(args[0]));
+                return !args.empty() && value_holds<CallablePtr>(args[0]) &&
+                       static_cast<bool>(value_get<CallablePtr>(args[0]));
             if (name == "is_undefined") {
                 if (args.empty())
                     throw Error(ErrorKind::vm, "is_undefined argument missing");
-                return std::holds_alternative<std::monostate>(args[0]);
+                return value_holds<std::monostate>(args[0]);
             }
             if (name == "is_string")
                 return value_is_string(args[0]);
             if (name == "is_array")
-                return std::holds_alternative<ArrayPtr>(args[0]);
+                return value_holds<ArrayPtr>(args[0]);
             if (name == "is_struct")
-                return std::holds_alternative<StructPtr>(args[0]);
+                return value_holds<StructPtr>(args[0]);
             if (name == "asset_get_index") {
                 const auto requested = text(0);
                 if (gmrt_project)
@@ -6570,13 +7318,13 @@ struct GameSession::Impl {
                     }
                 };
                 if (name == "variable_struct_get_names") {
-                    if (const auto *structure = std::get_if<StructPtr>(&args[0]); structure && *structure) {
+                    if (const auto structure = value_get_if<StructPtr>(&args[0]); structure && *structure) {
                         if (const auto instance = gmrt_instance_values.find(structure->get());
                             instance != gmrt_instance_values.end())
                             append_names(instance->second->vars);
                         else
                             append_names((*structure)->variables);
-                    } else if (const auto *callable = std::get_if<CallablePtr>(&args[0]);
+                    } else if (const auto callable = value_get_if<CallablePtr>(&args[0]);
                                callable && *callable && (*callable)->properties)
                         append_names((*callable)->properties->variables);
                 } else if (value_is_string(args[0]) && value_text(args[0]) == "global") {
@@ -6628,13 +7376,13 @@ struct GameSession::Impl {
             }
             if (name == "variable_struct_get" || name == "variable_struct_exists" ||
                 (name == "variable_instance_exists" && !args.empty() &&
-                 (std::holds_alternative<StructPtr>(args[0]) ||
-                  std::holds_alternative<CallablePtr>(args[0])))) {
+                 (value_holds<StructPtr>(args[0]) ||
+                  value_holds<CallablePtr>(args[0])))) {
                 if (args.size() < 2 || !value_is_string(args[1]))
                     throw Error(ErrorKind::vm, std::string(name) + " requires a struct and string name");
                 const auto key = value_string_view(args[1]);
                 const Value *value = nullptr;
-                if (const auto *structure = std::get_if<StructPtr>(&args[0]); structure && *structure) {
+                if (const auto structure = value_get_if<StructPtr>(&args[0]); structure && *structure) {
                     if (const auto instance = gmrt_instance_values.find(structure->get());
                         instance != gmrt_instance_values.end()) {
                         const auto found = instance->second->vars.find(key);
@@ -6643,7 +7391,7 @@ struct GameSession::Impl {
                     } else {
                         value = find_struct_variable(structure->get(), key);
                     }
-                } else if (const auto *callable = std::get_if<CallablePtr>(&args[0]);
+                } else if (const auto callable = value_get_if<CallablePtr>(&args[0]);
                            callable && *callable && (*callable)->properties) {
                     const auto found = (*callable)->properties->variables.find(key);
                     if (found != (*callable)->properties->variables.end())
@@ -6657,11 +7405,11 @@ struct GameSession::Impl {
                 if (args.size() < 3 || !value_is_string(args[1]))
                     throw Error(ErrorKind::vm, "variable_struct_set requires a struct, name, and value");
                 const auto key = value_string_view(args[1]);
-                if (const auto *structure = std::get_if<StructPtr>(&args[0]); structure && *structure) {
+                if (const auto structure = value_get_if<StructPtr>(&args[0]); structure && *structure) {
                     (*structure)->variables[key] = args[2];
                     return std::monostate{};
                 }
-                if (const auto *callable = std::get_if<CallablePtr>(&args[0]); callable && *callable) {
+                if (const auto callable = value_get_if<CallablePtr>(&args[0]); callable && *callable) {
                     if (!(*callable)->properties)
                         (*callable)->properties = make_struct();
                     (*callable)->properties->variables[key] = args[2];
@@ -6682,7 +7430,7 @@ struct GameSession::Impl {
                 return result;
             }
             if (name == "array_length" || name == "array_length_1d") {
-                const auto *array = std::get_if<ArrayPtr>(&args[0]);
+                const auto array = value_get_if<ArrayPtr>(&args[0]);
                 if (!array || !*array)
                     return std::int32_t{0};
                 if (const auto found = (*array)->row_lengths.find(0); found != (*array)->row_lengths.end())
@@ -6695,7 +7443,7 @@ struct GameSession::Impl {
                 return length;
             }
             if (name == "array_height_2d") {
-                const auto *array = std::get_if<ArrayPtr>(&args[0]);
+                const auto array = value_get_if<ArrayPtr>(&args[0]);
                 if (!array || !*array)
                     return std::int32_t{0};
                 std::int32_t height = 0;
@@ -6707,7 +7455,7 @@ struct GameSession::Impl {
                 return height;
             }
             if (name == "array_length_2d") {
-                const auto *array = std::get_if<ArrayPtr>(&args[0]);
+                const auto array = value_get_if<ArrayPtr>(&args[0]);
                 const int row = number(args[1]);
                 if (!array || !*array || row < 0 || row >= 32000)
                     return std::int32_t{0};
@@ -6723,7 +7471,7 @@ struct GameSession::Impl {
             if (name == "array_get") {
                 if (args.size() < 2)
                     throw Error(ErrorKind::vm, "array_get requires an array and index");
-                const auto *array = std::get_if<ArrayPtr>(&args[0]);
+                const auto array = value_get_if<ArrayPtr>(&args[0]);
                 const int index = number(args[1]);
                 if (!array || !*array || index < 0 || index >= 32000 * 32000)
                     return std::monostate{};
@@ -6733,7 +7481,7 @@ struct GameSession::Impl {
             if (name == "array_set") {
                 if (args.size() < 3)
                     throw Error(ErrorKind::vm, "array_set requires an array, index, and value");
-                const auto *array = std::get_if<ArrayPtr>(&args[0]);
+                const auto array = value_get_if<ArrayPtr>(&args[0]);
                 const int index = number(args[1]);
                 if (!array || !*array || index < 0 || index >= 32000 * 32000)
                     throw Error(ErrorKind::vm, "array_set received an invalid array or index");
@@ -6747,7 +7495,7 @@ struct GameSession::Impl {
             if (name == "array_push") {
                 if (args.size() < 2)
                     throw Error(ErrorKind::vm, "array_push requires an array and at least one value");
-                auto *array = std::get_if<ArrayPtr>(&args[0]);
+                auto array = value_get_if<ArrayPtr>(&args[0]);
                 if (!array || !*array)
                     throw Error(ErrorKind::vm, "array_push requires an array");
                 auto &elements = (*array)->elements;
@@ -6767,7 +7515,7 @@ struct GameSession::Impl {
             if (name == "array_pop") {
                 if (args.empty())
                     throw Error(ErrorKind::vm, "array_pop requires an array");
-                auto *array = std::get_if<ArrayPtr>(&args[0]);
+                auto array = value_get_if<ArrayPtr>(&args[0]);
                 if (!array || !*array)
                     throw Error(ErrorKind::vm, "array_pop requires an array");
                 auto &length = (*array)->row_lengths[0];
@@ -6787,7 +7535,7 @@ struct GameSession::Impl {
             if (name == "array_resize" || name == "array_insert" || name == "array_sort") {
                 if (args.empty())
                     throw Error(ErrorKind::vm, std::string(name) + " requires an array");
-                auto *array = std::get_if<ArrayPtr>(&args[0]);
+                auto array = value_get_if<ArrayPtr>(&args[0]);
                 if (!array || !*array)
                     throw Error(ErrorKind::vm, std::string(name) + " requires an array");
                 auto &elements = (*array)->elements;
@@ -6856,8 +7604,8 @@ struct GameSession::Impl {
                     } else
                         all_strings = false;
                 }
-                const auto *function = std::get_if<FunctionReference>(&args[1]);
-                const auto *callable = std::get_if<CallablePtr>(&args[1]);
+                const auto function = value_get_if<FunctionReference>(&args[1]);
+                const auto callable = value_get_if<CallablePtr>(&args[1]);
                 if (function || (callable && *callable)) {
                     auto compare = [&](const Value &left, const Value &right) {
                         const std::array<Value, 2> compare_args{left, right};
@@ -6886,7 +7634,7 @@ struct GameSession::Impl {
                         return value_number(left) < value_number(right);
                     };
                     std::stable_sort(contents.begin(), contents.end(), less);
-                    const bool ascending = std::holds_alternative<bool>(args[1]) ? std::get<bool>(args[1])
+                    const bool ascending = value_holds<bool>(args[1]) ? value_get<bool>(args[1])
                                                                                  : value_number(args[1]) != 0;
                     if (!ascending)
                         std::reverse(contents.begin(), contents.end());
@@ -6898,7 +7646,7 @@ struct GameSession::Impl {
             if (name == "array_delete") {
                 if (args.size() != 3)
                     throw Error(ErrorKind::vm, "array_delete requires an array, index, and count");
-                auto *array = std::get_if<ArrayPtr>(&args[0]);
+                auto array = value_get_if<ArrayPtr>(&args[0]);
                 if (!array || !*array)
                     throw Error(ErrorKind::vm, "array_delete requires an array");
                 auto &elements = (*array)->elements;
@@ -6934,8 +7682,8 @@ struct GameSession::Impl {
                 if (args.size() < 5)
                     throw Error(ErrorKind::vm, "array_copy requires destination, destination index, source, "
                                                "source index, and length");
-                auto *destination = std::get_if<ArrayPtr>(&args[0]);
-                const auto *source = std::get_if<ArrayPtr>(&args[2]);
+                auto destination = value_get_if<ArrayPtr>(&args[0]);
+                const auto source = value_get_if<ArrayPtr>(&args[2]);
                 if (!destination || !*destination || !source || !*source)
                     throw Error(ErrorKind::vm, "array_copy requires valid arrays");
                 auto array_length = [](const ArrayPtr &array) {
@@ -6991,7 +7739,7 @@ struct GameSession::Impl {
                 return std::monostate{};
             }
             if (name == "is_real")
-                return !value_is_string(args[0]) && !std::holds_alternative<std::monostate>(args[0]);
+                return !value_is_string(args[0]) && !value_holds<std::monostate>(args[0]);
             if (name == "string_upper" || name == "string_lower") {
                 auto str = text(0);
                 for (auto &c : str)
@@ -7031,7 +7779,7 @@ struct GameSession::Impl {
             if (name == "string_trim_start") {
                 std::string result = text(0);
                 if (args.size() > 1) {
-                    const auto *substrings = std::get_if<ArrayPtr>(&args[1]);
+                    const auto substrings = value_get_if<ArrayPtr>(&args[1]);
                     if (substrings && *substrings) {
                         std::int32_t length = 0;
                         if (const auto found = (*substrings)->row_lengths.find(0);
@@ -7078,8 +7826,8 @@ struct GameSession::Impl {
                 return output.str();
             }
             if (name == "is_numeric") {
-                if (std::holds_alternative<std::int32_t>(args[0]) ||
-                    std::holds_alternative<double>(args[0]) || std::holds_alternative<bool>(args[0]))
+                if (value_holds<std::int32_t>(args[0]) ||
+                    value_holds<double>(args[0]) || value_holds<bool>(args[0]))
                     return true;
                 const auto value = text(0);
                 const auto first = value.find_first_not_of(" \t\r\n");
@@ -7127,10 +7875,6 @@ struct GameSession::Impl {
                 return str.substr(static_cast<std::size_t>(start),
                                   static_cast<std::size_t>(std::max(0.0, n(2))));
             }
-            if (name == "string_length" || name == "string_byte_length" || name == "strlen") {
-                std::string tmp;
-                return static_cast<double>(text_view(0, tmp).size());
-            }
             if (name == "string_replace_all" || name == "string_replace") {
                 auto str = text(0);
                 const auto from = text(1), to = text(2);
@@ -7165,14 +7909,6 @@ struct GameSession::Impl {
                 str.insert(at, text(0));
                 return str;
             }
-            if (name == "string_char_at") {
-                std::string tmp;
-                const auto str = text_view(0, tmp);
-                const int at = std::max(0, static_cast<int>(n(1)) - 1);
-                return at >= 0 && static_cast<std::size_t>(at) < str.size()
-                           ? std::string(1, str[static_cast<std::size_t>(at)])
-                           : std::string{};
-            }
             if (name == "string_repeat") {
                 const auto count = std::clamp(static_cast<int>(n(1)), 0, 1'000'000);
                 const auto source = text(0);
@@ -7184,12 +7920,6 @@ struct GameSession::Impl {
                     result += source;
                 return result;
             }
-            if (name == "ord") {
-                const auto str = text(0);
-                return static_cast<std::int32_t>(str.empty() ? 0 : static_cast<unsigned char>(str[0]));
-            }
-            if (name == "chr")
-                return std::string(1, static_cast<char>(static_cast<int>(n(0))));
             if (name == "variable_global_exists")
                 return globals.contains(text(0));
             if (name == "variable_instance_exists") {
@@ -7382,11 +8112,11 @@ struct GameSession::Impl {
                     JsonValue serialized;
                     if (value_is_string(decoded))
                         serialized = std::string(value_string_view(decoded));
-                    else if (const auto *boolean = std::get_if<bool>(&decoded))
+                    else if (const auto boolean = value_get_if<bool>(&decoded))
                         serialized = *boolean;
-                    else if (std::holds_alternative<std::monostate>(decoded))
+                    else if (value_holds<std::monostate>(decoded))
                         serialized = std::monostate{};
-                    else if (const auto *array = std::get_if<ArrayPtr>(&decoded); array && *array) {
+                    else if (const auto array = value_get_if<ArrayPtr>(&decoded); array && *array) {
                         JsonValue::Array values;
                         int length = 0;
                         if (const auto found = (*array)->row_lengths.find(0);
@@ -7398,9 +8128,9 @@ struct GameSession::Impl {
                             const Value item = element ? *element : Value{std::int32_t{0}};
                             if (value_is_string(item))
                                 values.emplace_back(std::string(value_string_view(item)));
-                            else if (const auto *item_boolean = std::get_if<bool>(&item))
+                            else if (const auto item_boolean = value_get_if<bool>(&item))
                                 values.emplace_back(*item_boolean);
-                            else if (std::holds_alternative<std::monostate>(item))
+                            else if (value_holds<std::monostate>(item))
                                 values.emplace_back(std::monostate{});
                             else
                                 values.emplace_back(JsonNumber{value_text(item)});
@@ -7417,11 +8147,11 @@ struct GameSession::Impl {
                 auto &map = maps[id];
                 for (auto &[key, decoded] : json_decode(text(0))) {
                     Value value = std::monostate{};
-                    if (const auto *string = std::get_if<std::string>(&decoded.value))
+                    if (const auto *string = value_get_if<std::string>(&decoded.value))
                         value = *string;
-                    else if (const auto *boolean = std::get_if<bool>(&decoded.value))
+                    else if (const auto boolean = value_get_if<bool>(&decoded.value))
                         value = *boolean;
-                    else if (const auto *number = std::get_if<JsonNumber>(&decoded.value)) {
+                    else if (const auto number = value_get_if<JsonNumber>(&decoded.value)) {
                         try {
                             value = std::stod(number->text);
                         } catch (...) {
@@ -7496,12 +8226,12 @@ struct GameSession::Impl {
                 const auto equal = [&](const Value &value) {
                     if (value_is_string(value) && value_is_string(wanted))
                         return value_string_view(value) == value_string_view(wanted);
-                    const bool value_numeric = std::holds_alternative<std::int32_t>(value) ||
-                                               std::holds_alternative<double>(value) ||
-                                               std::holds_alternative<bool>(value);
-                    const bool wanted_numeric = std::holds_alternative<std::int32_t>(wanted) ||
-                                                std::holds_alternative<double>(wanted) ||
-                                                std::holds_alternative<bool>(wanted);
+                    const bool value_numeric = value_holds<std::int32_t>(value) ||
+                                               value_holds<double>(value) ||
+                                               value_holds<bool>(value);
+                    const bool wanted_numeric = value_holds<std::int32_t>(wanted) ||
+                                                value_holds<double>(wanted) ||
+                                                value_holds<bool>(wanted);
                     if (value_numeric && wanted_numeric)
                         return value_number(value) == value_number(wanted);
                     return value.index() == wanted.index() && value_text(value) == value_text(wanted);
@@ -7518,12 +8248,12 @@ struct GameSession::Impl {
             if (name == "ds_list_sort") {
                 auto &list = lists.at(static_cast<int>(n(0)));
                 auto less = [&](const Value &left, const Value &right) {
-                    const bool left_numeric = std::holds_alternative<std::int32_t>(left) ||
-                                              std::holds_alternative<double>(left) ||
-                                              std::holds_alternative<bool>(left);
-                    const bool right_numeric = std::holds_alternative<std::int32_t>(right) ||
-                                               std::holds_alternative<double>(right) ||
-                                               std::holds_alternative<bool>(right);
+                    const bool left_numeric = value_holds<std::int32_t>(left) ||
+                                              value_holds<double>(left) ||
+                                              value_holds<bool>(left);
+                    const bool right_numeric = value_holds<std::int32_t>(right) ||
+                                               value_holds<double>(right) ||
+                                               value_holds<bool>(right);
                     if (left_numeric && right_numeric)
                         return value_number(left) < value_number(right);
                     return value_text(left) < value_text(right);
@@ -7536,18 +8266,18 @@ struct GameSession::Impl {
             auto encode_ds_value = [&](std::string &encoded, const Value &value) {
                 char tag = 's';
                 std::string payload;
-                if (std::holds_alternative<std::monostate>(value)) {
+                if (value_holds<std::monostate>(value)) {
                     tag = 'u';
-                } else if (const auto *integer = std::get_if<std::int32_t>(&value)) {
+                } else if (const auto integer = value_get_if<std::int32_t>(&value)) {
                     tag = 'i';
                     payload = std::to_string(*integer);
-                } else if (const auto *real = std::get_if<double>(&value)) {
+                } else if (const auto real = value_get_if<double>(&value)) {
                     tag = 'd';
                     std::ostringstream number_text;
                     number_text.precision(std::numeric_limits<double>::max_digits10);
                     number_text << *real;
                     payload = number_text.str();
-                } else if (const auto *boolean = std::get_if<bool>(&value)) {
+                } else if (const auto boolean = value_get_if<bool>(&value)) {
                     tag = 'b';
                     payload = *boolean ? "1" : "0";
                 } else
@@ -8541,13 +9271,13 @@ struct GameSession::Impl {
                                      [&](const AnimationCurve &curve) { return curve.name == curve_name; });
                     return found == animation_curves.end() ? nullptr : &*found;
                 }
-                if (std::holds_alternative<std::int32_t>(value) || std::holds_alternative<double>(value)) {
+                if (value_holds<std::int32_t>(value) || value_holds<double>(value)) {
                     const int id = number(value);
                     return id >= 0 && static_cast<std::size_t>(id) < animation_curves.size()
                                ? &animation_curves[static_cast<std::size_t>(id)]
                                : nullptr;
                 }
-                if (const auto *structure = std::get_if<StructPtr>(&value); structure && *structure) {
+                if (const auto structure = value_get_if<StructPtr>(&value); structure && *structure) {
                     const auto found = (*structure)->variables.find("name");
                     if (found != (*structure)->variables.end() && value_is_string(found->second)) {
                         const auto curve_name = value_text(found->second);
@@ -8716,8 +9446,8 @@ struct GameSession::Impl {
                             channel_index = i;
                             break;
                         }
-                } else if (std::holds_alternative<std::int32_t>(args[1]) ||
-                           std::holds_alternative<double>(args[1])) {
+                } else if (value_holds<std::int32_t>(args[1]) ||
+                           value_holds<double>(args[1])) {
                     const int index = number(args[1]);
                     if (index >= 0)
                         channel_index = static_cast<std::size_t>(index);
@@ -8734,7 +9464,7 @@ struct GameSession::Impl {
             if (name == "animcurve_channel_evaluate") {
                 if (args.size() < 2)
                     throw Error(ErrorKind::vm, "animcurve_channel_evaluate requires channel and position");
-                const auto *channel_ptr = std::get_if<StructPtr>(&args[0]);
+                const auto channel_ptr = value_get_if<StructPtr>(&args[0]);
                 if (!channel_ptr || !*channel_ptr)
                     return 0.0;
                 const auto type_value = (*channel_ptr)->variables.find("type");
@@ -8742,7 +9472,7 @@ struct GameSession::Impl {
                 if (type_value == (*channel_ptr)->variables.end() ||
                     points_value == (*channel_ptr)->variables.end())
                     return 0.0;
-                const auto *points = std::get_if<ArrayPtr>(&points_value->second);
+                const auto points = value_get_if<ArrayPtr>(&points_value->second);
                 if (!points || !*points)
                     return 0.0;
                 const auto length = (*points)->row_lengths.find(0);
@@ -8752,7 +9482,8 @@ struct GameSession::Impl {
                 values.reserve(static_cast<std::size_t>(length->second));
                 for (std::int32_t i = 0; i < length->second; ++i) {
                     const auto *point_value = (*points)->elements.find(i);
-                    const auto *point_ptr = point_value ? std::get_if<StructPtr>(point_value) : nullptr;
+                    const auto point_ptr =
+                        point_value ? value_get_if<StructPtr>(point_value) : ValueBox<StructPtr>{};
                     if (!point_ptr || !*point_ptr)
                         continue;
                     const auto x = (*point_ptr)->variables.find("posx");
@@ -9372,7 +10103,7 @@ struct GameSession::Impl {
             if (name == "layer_script_begin" || name == "layer_script_end") {
                 if (auto *layer = find_layer(layer_id_argument(0))) {
                     Value script = args.size() > 1 ? args[1] : Value{std::monostate{}};
-                    if (const auto *id = std::get_if<std::int32_t>(&script); id && *id == -1)
+                    if (const auto id = value_get_if<std::int32_t>(&script); id && *id == -1)
                         script = std::monostate{};
                     if (name == "layer_script_begin")
                         layer->begin_script = std::move(script);
@@ -10015,27 +10746,13 @@ struct GameSession::Impl {
                     return std::int32_t{sprite.top};
                 return std::int32_t{sprite.bottom};
             }
-            if (name == "draw_set_color" || name == "draw_set_colour") {
-                draw_color = static_cast<unsigned>(n(0));
-                current_canvas().color(draw_color);
-                return std::monostate{};
-            }
             if (name == "draw_get_color")
                 return static_cast<double>(draw_color);
-            if (name == "draw_set_alpha") {
-                draw_alpha = n(0);
-                current_canvas().alpha(draw_alpha);
-                return std::monostate{};
-            }
             if (name == "draw_get_alpha")
                 return draw_alpha;
             if (name == "font_add_sprite_ext")
                 return static_cast<std::int32_t>(assets.add_sprite_font(static_cast<int>(n(0)), text(1),
                                                                         n(2) != 0, static_cast<int>(n(3))));
-            if (name == "draw_set_font") {
-                draw_font = static_cast<int>(n(0));
-                return std::monostate{};
-            }
             if (name == "draw_get_font")
                 return std::int32_t{draw_font};
             if (name == "draw_set_halign") {
@@ -10058,7 +10775,7 @@ struct GameSession::Impl {
             if (name == "matrix_multiply") {
                 Matrix4 result = multiply_matrix(matrix_from_value(args[0]), matrix_from_value(args[1]));
                 if (args.size() > 2) {
-                    const auto *destination = std::get_if<ArrayPtr>(&args[2]);
+                    const auto destination = value_get_if<ArrayPtr>(&args[2]);
                     if (!destination || !*destination)
                         throw Error(ErrorKind::vm, "matrix_multiply result must be an array");
                     for (std::size_t i = 0; i < result.size(); ++i)
@@ -10166,8 +10883,8 @@ struct GameSession::Impl {
                     }
                 }
                 if (args.size() > (name == "matrix_build_lookat" ? 9U : 4U)) {
-                    const auto *destination =
-                        std::get_if<ArrayPtr>(&args[name == "matrix_build_lookat" ? 9 : 4]);
+                    const auto destination =
+                        value_get_if<ArrayPtr>(&args[name == "matrix_build_lookat" ? 9 : 4]);
                     if (!destination || !*destination)
                         throw Error(ErrorKind::vm, "matrix result must be an array");
                     for (std::size_t i = 0; i < result.size(); ++i)
@@ -10355,25 +11072,6 @@ struct GameSession::Impl {
             }
             if (name == "draw_get_valign")
                 return std::int32_t{valign};
-            if (name == "draw_text") {
-                std::string storage;
-                assets.draw_text(current_canvas(), draw_font, n(0), n(1), text_view(2, storage), draw_color,
-                                 draw_alpha, halign, valign);
-                return std::monostate{};
-            }
-            if (name == "draw_text_color" || name == "draw_text_colour") {
-                const unsigned color = static_cast<unsigned>((n(3) + n(4) + n(5) + n(6)) / 4);
-                std::string storage;
-                assets.draw_text(current_canvas(), draw_font, n(0), n(1), text_view(2, storage), color, n(7),
-                                 halign, valign);
-                return std::monostate{};
-            }
-            if (name == "draw_text_transformed") {
-                std::string storage;
-                assets.draw_text(current_canvas(), draw_font, n(0), n(1), text_view(2, storage), draw_color,
-                                 draw_alpha, halign, valign, n(3), n(4), n(5));
-                return std::monostate{};
-            }
             if (name == "draw_text_transformed_color") {
                 std::string storage;
                 assets.draw_text(current_canvas(), draw_font, n(0), n(1), text_view(2, storage),
@@ -10867,28 +11565,6 @@ struct GameSession::Impl {
                 bind_gpu_target(current_canvas());
                 return std::monostate{};
             }
-            if (name == "string_width")
-                return assets.text_width(draw_font, text(0));
-            if (name == "string_height")
-                return assets.text_height(draw_font);
-            auto average_color_arguments = [&](std::size_t first, std::size_t count) {
-                std::array<unsigned, 3> channels{};
-                for (std::size_t i = 0; i < count; ++i) {
-                    const unsigned color = static_cast<unsigned>(n(first + i));
-                    channels[0] += (color >> 16) & 255;
-                    channels[1] += (color >> 8) & 255;
-                    channels[2] += color & 255;
-                }
-                return ((channels[0] / count) << 16) | ((channels[1] / count) << 8) | (channels[2] / count);
-            };
-            if (name == "draw_rectangle") {
-                assets.rectangle(current_canvas(), n(0), n(1), n(2), n(3), n(4) != 0);
-                return std::monostate{};
-            }
-            if (name == "ossafe_fill_rectangle") {
-                assets.rectangle(current_canvas(), n(0), n(1), n(2), n(3), false);
-                return std::monostate{};
-            }
             if (name == "draw_circle" || name == "draw_circle_color" || name == "draw_circle_colour") {
                 const bool colored = name != "draw_circle";
                 if (colored) {
@@ -10950,12 +11626,6 @@ struct GameSession::Impl {
                 const double radius_y = extended ? n(5) : std::min(10.0, height / 4);
                 assets.draw_round_rectangle(current_canvas(), n(0), n(1), n(2), n(3), radius_x, radius_y,
                                             outline);
-                return std::monostate{};
-            }
-            if (name == "draw_rectangle_color" || name == "draw_rectangle_colour") {
-                draw_color = average_color_arguments(4, 4);
-                current_canvas().color(draw_color);
-                assets.rectangle(current_canvas(), n(0), n(1), n(2), n(3), n(8) != 0);
                 return std::monostate{};
             }
             if (name == "draw_healthbar") {
@@ -11090,7 +11760,7 @@ struct GameSession::Impl {
             if (name == "gpu_set_colorwriteenable" || name == "gpu_set_colourwriteenable") {
                 auto enabled = std::array<bool, 4>{true, true, true, true};
                 if (!args.empty()) {
-                    if (const auto *array = std::get_if<ArrayPtr>(&args[0]); array && *array) {
+                    if (const auto array = value_get_if<ArrayPtr>(&args[0]); array && *array) {
                         for (std::size_t i = 0; i < enabled.size(); ++i) {
                             const auto *value = (*array)->elements.find(static_cast<std::int32_t>(i));
                             if (value)
@@ -11204,7 +11874,7 @@ struct GameSession::Impl {
                 name == "draw_set_blend_mode_ext") {
                 const bool separate_alpha = name == "gpu_set_blendmode_ext_sepalpha";
                 if (args.size() == 1) {
-                    const auto *values = std::get_if<ArrayPtr>(&args[0]);
+                    const auto values = value_get_if<ArrayPtr>(&args[0]);
                     if (!values || !*values)
                         throw Error(ErrorKind::vm, "extended blend mode requires factors or an array");
                     const int count = separate_alpha ? 4 : 2;
@@ -11303,12 +11973,6 @@ struct GameSession::Impl {
                                            col, alpha);
                 return std::monostate{};
             }
-            if (name == "draw_sprite") {
-                const auto f = n(1) < 0 ? value_number(self->vars.at("image_index")) : n(1);
-                assets.draw_sprite(current_canvas(), static_cast<int>(n(0)), f, n(2), n(3), 1, 1, 0, 0xffffff,
-                                   draw_alpha);
-                return std::monostate{};
-            }
             if (name == "draw_sprite_pos") {
                 if (args.size() < 11)
                     throw Error(ErrorKind::vm, "draw_sprite_pos requires 11 arguments");
@@ -11317,12 +11981,6 @@ struct GameSession::Impl {
                 for (std::size_t i = 0; i < corners.size(); ++i)
                     corners[i] = n(i + 2);
                 assets.draw_sprite_pos(current_canvas(), static_cast<int>(n(0)), frame, corners, n(10));
-                return std::monostate{};
-            }
-            if (name == "draw_sprite_ext") {
-                assets.draw_sprite(current_canvas(), static_cast<int>(n(0)),
-                                   n(1) < 0 ? value_number(self->vars.at("image_index")) : n(1), n(2), n(3),
-                                   n(4), n(5), n(6), static_cast<unsigned>(n(7)), n(8));
                 return std::monostate{};
             }
             if (name == "draw_sprite_stretched") {
@@ -11347,18 +12005,6 @@ struct GameSession::Impl {
                 const double sy = info.height ? n(5) / info.height : 1;
                 assets.draw_sprite(current_canvas(), sprite, frame, n(2), n(3), sx, sy, 0,
                                    static_cast<unsigned>(n(6)), n(7));
-                return std::monostate{};
-            }
-            if (name == "draw_self") {
-                const int sprite = static_cast<int>(value_number(self->vars.at("sprite_index")));
-                if (sprite >= 0)
-                    assets.draw_sprite(current_canvas(), sprite, value_number(self->vars.at("image_index")),
-                                       value_number(self->vars.at("x")), value_number(self->vars.at("y")),
-                                       value_number(self->vars.at("image_xscale")),
-                                       value_number(self->vars.at("image_yscale")),
-                                       value_number(self->vars.at("image_angle")),
-                                       static_cast<unsigned>(value_number(self->vars.at("image_blend"))),
-                                       value_number(self->vars.at("image_alpha")));
                 return std::monostate{};
             }
             if (name == "draw_getpixel") {
@@ -12356,13 +13002,13 @@ struct GameSession::Impl {
             if (name == "instance_exists") {
                 if (args.empty())
                     throw Error(ErrorKind::vm, "instance_exists requires an instance or object id");
-                if (const auto *structure = std::get_if<StructPtr>(&args[0])) {
+                if (const auto structure = value_get_if<StructPtr>(&args[0])) {
                     if (!*structure)
                         return false;
                     const auto found = gmrt_instance_values.find(structure->get());
                     return found != gmrt_instance_values.end() && found->second && found->second->alive;
                 }
-                if (std::holds_alternative<CallablePtr>(args[0]) || std::holds_alternative<ArrayPtr>(args[0]))
+                if (value_holds<CallablePtr>(args[0]) || value_holds<ArrayPtr>(args[0]))
                     return false;
                 return first_target(static_cast<int>(n(0)), self, other) != nullptr;
             }
@@ -12465,11 +13111,11 @@ struct GameSession::Impl {
                 p.id = next_id++;
                 const auto i = make(p);
                 if (args.size() > 4) {
-                    if (const auto *initial = std::get_if<StructPtr>(&args[4]); initial && *initial) {
+                    if (const auto initial = value_get_if<StructPtr>(&args[4]); initial && *initial) {
                         for (const auto &[name, value] : (*initial)->variables)
                             i->vars[std::string(name)] = value;
                         i->manual_depth = (*initial)->variables.contains("depth");
-                    } else if (!std::holds_alternative<std::monostate>(args[4]))
+                    } else if (!value_holds<std::monostate>(args[4]))
                         throw Error(ErrorKind::vm, "instance_create_layer initial values must be a struct");
                 }
                 update_spatial_instance(*i);
@@ -12488,10 +13134,10 @@ struct GameSession::Impl {
                 i->vars["depth"] = depth;
                 i->manual_depth = true;
                 if (args.size() > 4) {
-                    if (const auto *initial = std::get_if<StructPtr>(&args[4]); initial && *initial)
+                    if (const auto initial = value_get_if<StructPtr>(&args[4]); initial && *initial)
                         for (const auto &[name, value] : (*initial)->variables)
                             i->vars[std::string(name)] = value;
-                    else if (!std::holds_alternative<std::monostate>(args[4]))
+                    else if (!value_holds<std::monostate>(args[4]))
                         throw Error(ErrorKind::vm, "instance_create_depth initial values must be a struct");
                 }
                 update_spatial_instance(*i);
@@ -13002,12 +13648,6 @@ struct GameSession::Impl {
                 const double value = n(0);
                 return std::int32_t{value > 0 ? 1 : value < 0 ? -1 : 0};
             }
-            if (name == "floor")
-                return std::floor(n(0));
-            if (name == "ceil")
-                return std::ceil(n(0));
-            if (name == "round")
-                return std::nearbyint(n(0));
             if (name == "sin")
                 return std::sin(n(0));
             if (name == "dsin")
@@ -13778,10 +14418,10 @@ struct GameSession::Impl {
                         found->due_frame += found->period_frames;
                     else
                         delayed_calls.erase(found);
-                    if (const auto *function = std::get_if<FunctionReference>(&timer.callback))
+                    if (const auto function = value_get_if<FunctionReference>(&timer.callback))
                         invoke_function(function->symbol_id, std::span<const Value>{}, timer.self, timer.other,
                                         timer.struct_self);
-                    else if (const auto *callable = std::get_if<CallablePtr>(&timer.callback);
+                    else if (const auto callable = value_get_if<CallablePtr>(&timer.callback);
                              callable && *callable && (*callable)->invoke)
                         (*callable)->invoke(std::span<const Value>{},
                                             timer.self ? std::optional<int>{timer.self->id} : std::nullopt);
@@ -14096,7 +14736,7 @@ struct GameSession::Impl {
                 }
             };
             auto run_layer_script = [&](const Value &script, const InstancePtr &context) {
-                if (std::holds_alternative<std::monostate>(script))
+                if (value_holds<std::monostate>(script))
                     return;
                 const auto old_event_type = engine.find("event_type");
                 const auto old_event_number = engine.find("event_number");
@@ -14108,11 +14748,11 @@ struct GameSession::Impl {
                                                      : std::optional<Value>{old_event_number->second};
                 engine["event_type"] = std::int32_t{8};
                 engine["event_number"] = std::int32_t{0};
-                if (const auto *callable = std::get_if<CallablePtr>(&script);
+                if (const auto callable = value_get_if<CallablePtr>(&script);
                     callable && *callable && (*callable)->invoke)
                     (*callable)->invoke(std::span<const Value>{},
                                         context ? std::optional<int>{context->id} : std::nullopt);
-                else if (const auto *function = std::get_if<FunctionReference>(&script))
+                else if (const auto function = value_get_if<FunctionReference>(&script))
                     invoke_function(function->symbol_id, std::span<const Value>{}, context, {});
                 if (saved_event_type)
                     engine["event_type"] = *saved_event_type;
@@ -14566,23 +15206,25 @@ GameSession::TickProfile GameSession::take_tick_profile() noexcept {
     return profile;
 }
 void GameSession::text_input(std::string_view text) {
-    auto *typed = std::get_if<std::string>(&impl_->engine.at("keyboard_string"));
-    if (!typed)
+    auto &kb = impl_->engine.at("keyboard_string");
+    if (!kb.is_string())
         return;
+    std::string typed(kb.as_string_view());
     for (const unsigned char character : text) {
         if (character == '\b') {
-            if (!typed->empty()) {
-                typed->pop_back();
-                while (!typed->empty() && (static_cast<unsigned char>(typed->back()) & 0xc0) == 0x80)
-                    typed->pop_back();
+            if (!typed.empty()) {
+                typed.pop_back();
+                while (!typed.empty() && (static_cast<unsigned char>(typed.back()) & 0xc0) == 0x80)
+                    typed.pop_back();
             }
         } else if (character == '\r') {
-            typed->push_back('\n');
+            typed.push_back('\n');
         } else if (character >= 32) {
-            typed->push_back(static_cast<char>(character));
+            typed.push_back(static_cast<char>(character));
         }
         impl_->engine["keyboard_lastkey"] = static_cast<std::int32_t>(character);
     }
+    kb = std::move(typed);
 }
 const Canvas &GameSession::canvas() const {
     return impl_->canvas;
