@@ -1,6 +1,8 @@
 #include "play.hpp"
 #if REGML_WII
 #include "audio/wii/output.hpp"
+#elif REGML_DSI
+#include "audio/dsi/output.hpp"
 #elif REGML_MINIAUDIO
 #include "audio/miniaudio/output.hpp"
 #elif REGML_OPENAL
@@ -9,6 +11,10 @@
 #if REGML_WII
 #include "platform/wii/host.hpp"
 #include "platform/wii/renderer.hpp"
+#elif REGML_DSI
+#include "platform/dsi/gpu.hpp"
+#include "platform/dsi/renderer.hpp"
+#include <nds.h>
 #endif
 #if REGML_GLMODERN
 #include "glmodern/gl_gpu.hpp"
@@ -200,6 +206,7 @@ void sdl_ok(int status, std::string_view operation) {
 }
 struct SdlLifetime {
     SdlLifetime() {
+#if !REGML_DSI
         SDL_SetMainReady();
 #if REGML_WII
         sdl_ok(SDL_Init(SDL_INIT_TIMER), "SDL timer initialization");
@@ -210,12 +217,17 @@ struct SdlLifetime {
 #else
         sdl_ok(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_TIMER), "SDL initialization");
 #endif
+#endif
     }
-    ~SdlLifetime() { SDL_Quit(); }
+    ~SdlLifetime() {
+#if !REGML_DSI
+        SDL_Quit();
+#endif
+    }
     SdlLifetime(const SdlLifetime &) = delete;
     SdlLifetime &operator=(const SdlLifetime &) = delete;
 };
-#if !REGML_WII
+#if !REGML_WII && !REGML_DSI
 struct WindowDelete {
     void operator()(SDL_Window *p) const { SDL_DestroyWindow(p); }
 };
@@ -984,8 +996,10 @@ class VideoWindow {
     WiiRenderer renderer_;
     WiiInput input_;
 };
+#elif REGML_DSI && !REGML_WITH_SDL2
+using VideoWindow = DsiVideoWindow;
 #endif
-#if REGML_WITH_SDL2 || REGML_WII
+#if REGML_WITH_SDL2 || REGML_WII || REGML_DSI
 class AudioDevice {
   public:
 #if REGML_WII
@@ -995,6 +1009,14 @@ class AudioDevice {
 
   private:
     WiiAudioOutput output_;
+#elif REGML_DSI
+    AudioDevice(GameSession &session, double speed) : output_(session, speed) {}
+    void set_speed(double speed) { output_.set_speed(speed); }
+    void pump() { output_.pump(); }
+
+  private:
+    using AudioOutput = DsiAudioOutput;
+    AudioOutput output_;
 #elif REGML_MINIAUDIO
     AudioDevice(GameSession &session, double speed) : output_(session, speed) {}
     void set_speed(double speed) { output_.set_speed(speed); }
@@ -1146,7 +1168,7 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
     if (options.frame_limit > 1'000'000)
         throw Error(ErrorKind::usage, "frame limit exceeds 1000000");
     trace_stage("load.begin");
-#if REGML_WITH_SDL2 || REGML_WII
+#if REGML_WITH_SDL2 || REGML_WII || REGML_DSI
     std::optional<VideoWindow> video_window;
     if (!options.headless) {
         video_window.emplace(options.hidden, false, options.speed_controls, options.opengl);
@@ -1154,7 +1176,7 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
 #endif
     trace_stage("video.ready");
     auto show_error = [&](std::string_view title, std::string_view report) {
-#if REGML_WITH_SDL2 && !REGML_WEB && !REGML_WII
+#if REGML_WITH_SDL2 && !REGML_WEB && !REGML_WII && !REGML_DSI
         if (video_window && !options.hidden)
             video_window->show_error_reporter(title, report);
 #elif REGML_WII
@@ -1164,6 +1186,16 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
             draw_console_error(error_canvas, title, report);
             do {
                 video_window->present(error_canvas);
+            } while (!video_window->poll_error_dismiss());
+        }
+#elif REGML_DSI
+        std::printf("\n[%.*s]\n%.*s\nPress any button...\n",
+                    static_cast<int>(title.size()), title.data(),
+                    static_cast<int>(report.size()), report.data());
+        std::fflush(stdout);
+        if (video_window && !options.hidden) {
+            do {
+                video_window->present(Canvas(1, 1));
             } while (!video_window->poll_error_dismiss());
         }
 #else
@@ -1183,7 +1215,7 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
     trace_stage("session.begin");
     try {
         game = std::make_unique<GameSession>(package, options.seed, options.save_directory,
-#if REGML_WITH_SDL2 || REGML_WII
+#if REGML_WITH_SDL2 || REGML_WII || REGML_DSI
                                              video_window ? video_window->gamepad_state() : GamepadState{},
 #else
                                              GamepadState{},
@@ -1199,7 +1231,7 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
     }
     GameSession &session = *game;
     session.profile_tick(profile.enabled());
-#if REGML_WITH_SDL2 || REGML_WII
+#if REGML_WITH_SDL2 || REGML_WII || REGML_DSI
     if (video_window && video_window->is_opengl())
         session.canvas().gpu_target(true);
 #endif
@@ -1267,16 +1299,31 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
             }
         }
     } else {
-#if REGML_WITH_SDL2 || REGML_WII
+#if REGML_WITH_SDL2 || REGML_WII || REGML_DSI
         trace_stage("video.begin", &session);
         auto &window = *video_window;
         trace_stage("audio.begin", &session);
+#if REGML_DSI
+        std::printf("Stage: audio init\n");
+        std::fflush(stdout);
+#endif
         AudioDevice audio(session, options.speed_multiplier);
         trace_stage("audio.end", &session);
+#if REGML_DSI
+        std::printf("Stage: main loop\n");
+        std::fflush(stdout);
+#endif
         auto next = std::chrono::steady_clock::now();
         auto previous_frame = next;
         double debug_frame_ms = 1000.0 / std::max(session.speed(), 1.0);
         auto speed_multiplier = options.speed_multiplier;
+#if REGML_DSI
+        std::string dsi_last_room;
+        timerStart(0, ClockDivider_1024, 0, nullptr);
+        std::uint32_t dsi_tick_accum = 0;
+        std::uint32_t dsi_pres_accum = 0;
+        std::size_t dsi_window_frames = 0;
+#endif
         while (options.frame_limit == 0 || session.frames() < options.frame_limit) {
             using Clock = std::chrono::steady_clock;
             const auto frame_begin = profile.enabled() ? Clock::now() : Clock::time_point{};
@@ -1298,19 +1345,66 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
             auto tick_end = Clock::time_point{};
             auto present_end = Clock::time_point{};
             try {
+#if REGML_DSI
+                const std::uint16_t dsi_t0 = TIMER0_DATA;
+#endif
                 window.tick_game(session, replay.empty() ? nullptr : &replay_keys,
                                  replay.empty() ? nullptr : &replay_pressed);
                 audio.pump();
+#if REGML_DSI
+                const std::uint16_t dsi_t1 = TIMER0_DATA;
+#endif
                 tick_end = profile.enabled() ? Clock::now() : Clock::time_point{};
                 if (options.debug_overlay)
                     draw_debug_overlay(session, debug_frame_ms);
                 trace_stage("present", &session);
+#if REGML_DSI
+                if (session.frames() == 1) {
+                    std::printf("Boot OK (%s, d=%zu, Q/W=spd)\n",
+                                (REG_SCFG_CLK & 1) ? "134MHz" : "67MHz",
+                                regml::dsi_gpu_frame_draw_calls());
+                    std::fflush(stdout);
+                }
+                if (session.room_name() != dsi_last_room) {
+                    dsi_last_room = session.room_name();
+                    std::printf("Room: %s\n", dsi_last_room.c_str());
+                    std::fflush(stdout);
+                }
+#endif
 #if REGML_GLMODERN
                 regml::glmodern::gl_gpu_set_frame_number(session.frames());
 #elif REGML_GX2
                 regml::gx2::gx2_gpu_set_frame_number(session.frames());
+#elif REGML_DSI
+                regml::dsi_gpu_set_frame_number(session.frames());
+#endif
+#if REGML_DSI
+                const std::uint16_t dsi_p0 = TIMER0_DATA;
 #endif
                 window.present(session.canvas());
+#if REGML_DSI
+                const std::uint16_t dsi_p1 = TIMER0_DATA;
+                dsi_tick_accum += static_cast<std::uint16_t>(dsi_t1 - dsi_t0);
+                dsi_pres_accum += static_cast<std::uint16_t>(dsi_p1 - dsi_p0);
+                ++dsi_window_frames;
+                const std::size_t fnum = session.frames();
+                if (fnum == 60 || fnum == 120 || fnum == 180 || (fnum % 300) == 0) {
+                    constexpr double kTimerHz = static_cast<double>(BUS_CLOCK) / 1024.0;
+                    const double total_s = static_cast<double>(dsi_tick_accum + dsi_pres_accum) / kTimerHz;
+                    const double fps = total_s > 0.0 ? (static_cast<double>(dsi_window_frames) / total_s) : 0.0;
+                    const double inv_frames_ms = dsi_window_frames > 0
+                        ? (1000.0 / (kTimerHz * static_cast<double>(dsi_window_frames)))
+                        : 0.0;
+                    const double avg_tick_ms = static_cast<double>(dsi_tick_accum) * inv_frames_ms;
+                    const double avg_pres_ms = static_cast<double>(dsi_pres_accum) * inv_frames_ms;
+                    std::printf("F%zu: %.1ffps t=%.1f p=%.1f d=%zu\n",
+                                fnum, fps, avg_tick_ms, avg_pres_ms, regml::dsi_gpu_frame_draw_calls());
+                    std::fflush(stdout);
+                    dsi_tick_accum = 0;
+                    dsi_pres_accum = 0;
+                    dsi_window_frames = 0;
+                }
+#endif
                 present_end = profile.enabled() ? Clock::now() : Clock::time_point{};
 #if REGML_WII
                 if (!options.trace_log.empty()) {
@@ -1330,7 +1424,7 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
             trace_stage("delay", &session);
             const auto frame_time = std::chrono::duration<double>(1.0 / (session.speed() * speed_multiplier));
             next += std::chrono::duration_cast<std::chrono::steady_clock::duration>(frame_time);
-#if !REGML_WII
+#if !REGML_WII && !REGML_DSI
             if (!options.hidden) {
                 // skip missed frames instead of racing through the backlog
                 next = std::max(next, std::chrono::steady_clock::now());

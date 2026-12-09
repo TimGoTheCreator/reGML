@@ -396,6 +396,8 @@ LinkedPackage link_legacy_package(const Package &package,
     };
     resolve(result.variables, true);
     resolve(result.functions, false);
+    result.reference_addresses.shrink_to_fit();
+    result.reference_symbols.shrink_to_fit();
     if (lazy_programs) {
         for (std::size_t i = 0; i < result.reference_symbols.size(); ++i) {
             if (result.reference_symbols[i] >= reference_variable_flag) {
@@ -425,6 +427,40 @@ LinkedPackage link_legacy_package(const Package &package,
     }
     return result;
 }
+Instruction LinkedPackage::decode_streamed_instruction(const Package &package,
+                                                       std::size_t code_index,
+                                                       std::size_t pc,
+                                                       std::vector<std::uint8_t> &window,
+                                                       std::size_t &window_offset) const {
+    const auto program_index = shared_code ? code_to_program.at(code_index) : code_index;
+    const auto &target = programs.at(program_index);
+    if (pc + 4 > target.byte_length)
+        throw Error(ErrorKind::malformed, "streamed pc outside code bounds", target.origin + pc);
+    constexpr std::size_t kWindowBytes = 16384;
+    if (window.empty() || pc < window_offset ||
+        std::min(pc + 12, target.byte_length) > window_offset + window.size()) {
+        const auto actual_code = shared_code ? program_code_entries.at(program_index) : code_index;
+        const auto &code_entry = package.code().at(actual_code);
+        window_offset = pc & ~std::size_t{255};
+        const auto want = std::min(kWindowBytes, target.byte_length - window_offset);
+        window.resize(want);
+        package.read_into(code_entry.bytecode_offset + window_offset, window);
+    }
+    const BinaryView view(window, target.origin + window_offset);
+    Instruction ins =
+        decode_one(view, pc, target.byte_length, target.bytecode_version, window_offset);
+    const auto range = program_reference_ranges.at(program_index);
+    const auto begin = reference_addresses.begin() + static_cast<std::ptrdiff_t>(range.offset);
+    const auto end = begin + static_cast<std::ptrdiff_t>(range.count);
+    const auto address = static_cast<std::uint32_t>(target.origin + pc);
+    const auto found = std::lower_bound(begin, end, address);
+    if (found != end && *found == address) {
+        const auto sym = reference_symbols[static_cast<std::size_t>(found - reference_addresses.begin())];
+        if (sym != Instruction::no_symbol)
+            ins.symbol_id = sym;
+    }
+    return ins;
+}
 Program &LinkedPackage::program(const Package &package, std::size_t index) {
     const auto program_index = shared_code ? code_to_program.at(index) : index;
     if (lazy_programs) {
@@ -436,8 +472,27 @@ Program &LinkedPackage::program(const Package &package, std::size_t index) {
     if (!lazy_programs || !target.instructions.empty() || target.byte_length == 0)
         return target;
     const auto code_index = shared_code ? program_code_entries.at(program_index) : index;
+#if REGML_DSI
+    const bool trace_big = target.byte_length > 65536;
+    if (trace_big) {
+        std::printf("prog %zu: read %zu...\n", code_index, target.byte_length);
+        std::fflush(stdout);
+    }
+#endif
     const auto bytes = package.code_bytes(code_index);
+#if REGML_DSI
+    if (trace_big) {
+        std::printf("prog %zu: decode...\n", code_index);
+        std::fflush(stdout);
+    }
+#endif
     auto decoded = decode(BinaryView(bytes, target.origin), target.bytecode_version, {1'000'000, false});
+#if REGML_DSI
+    if (trace_big) {
+        std::printf("prog %zu: bind %zu ins...\n", code_index, decoded.instructions.size());
+        std::fflush(stdout);
+    }
+#endif
     if (program_index >= program_reference_ranges.size())
         throw Error(ErrorKind::malformed, "program has no compact reference range", target.origin);
     const auto range = program_reference_ranges[program_index];
@@ -482,8 +537,12 @@ void LinkedPackage::release_program(std::size_t program_index) {
 void LinkedPackage::release_programs(std::span<const std::size_t> active_programs) {
     if (!lazy_programs)
         return;
-#if REGML_WII || REGML_LOW_MEMORY
+#if REGML_WII || REGML_DSI || REGML_LOW_MEMORY
+#if REGML_DSI
+    constexpr std::size_t retained_program_limit = 256 * 1024;
+#else
     constexpr std::size_t retained_program_limit = 1024 * 1024;
+#endif
     if (decoded_program_bytes <= retained_program_limit)
         return;
     std::array<std::size_t, 192> retained{};

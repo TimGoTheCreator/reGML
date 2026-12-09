@@ -16,7 +16,7 @@ namespace regml {
 class GmrtProject;
 class GameAssets {
   public:
-    explicit GameAssets(const Package &package);
+    explicit GameAssets(const Package &package, const std::filesystem::path &directory = {});
     GameAssets(const Package &package, const GmrtProject &project);
     struct Sprite {
         std::string_view name;
@@ -189,6 +189,7 @@ class GameAssets {
                               double radius_y,
                               bool outline) const;
     void rectangle(Canvas &canvas, double x1, double y1, double x2, double y2, bool outline) const;
+    void evict_cpu_caches() noexcept;
 
   private:
     static int unpack_sprite_reference(int id) noexcept {
@@ -236,10 +237,16 @@ class GameAssets {
         std::array<Glyph, 256> glyphs{};
         std::bitset<256> has_glyph{};
         const Region *atlas = nullptr;
+        std::uint16_t orig_atlas_x = 0, orig_atlas_y = 0;
+        bool has_orig_atlas = false;
         bool page_per_glyph = false;
     };
     static_assert(sizeof(std::bitset<256>) <= 32, "glyph presence should stay bit-packed");
+#if REGML_DSI
+    static constexpr std::size_t max_dynamic_sprites_ = 64;
+#else
     static constexpr std::size_t max_dynamic_sprites_ = 4096;
+#endif
     static constexpr std::size_t max_dynamic_sprite_bytes_ = 16ULL * 1024 * 1024;
     const Package &package_;
     std::uint32_t cache_generation_ = 0;
@@ -261,9 +268,26 @@ class GameAssets {
     std::size_t dynamic_sprite_count_ = 0;
     std::size_t dynamic_sprite_bytes_ = 0;
     std::vector<std::size_t> backgrounds_;
+    struct DsiTexpackPage {
+        std::uint32_t orig_w = 0, orig_h = 0, scaled_w = 0, scaled_h = 0;
+        std::uint64_t data_offset = 0;
+        std::uint32_t data_bytes = 0;
+        bool valid = false;
+    };
+    struct DsiTexpackRect {
+        std::uint32_t page = 0;
+        std::uint16_t rx = 0, ry = 0, rw = 0, rh = 0;
+        std::uint64_t data_offset = 0;
+    };
+    std::filesystem::path dsi_texpack_path_;
+    std::vector<DsiTexpackPage> dsi_texpack_pages_;
+    std::vector<DsiTexpackRect> dsi_texpack_rects_;
 #if REGML_WII
     static constexpr std::size_t page_cache_limit_ = 2ULL * 1024 * 1024;
     static constexpr std::size_t region_cache_limit_ = 512ULL * 1024;
+#elif REGML_DSI
+    static constexpr std::size_t page_cache_limit_ = 256ULL * 1024;
+    static constexpr std::size_t region_cache_limit_ = 64ULL * 1024;
 #elif REGML_WIIU
     // Wii U has enough memory to retain large decoded texture pages. A tiny
     // low-memory cache repeatedly inflates the same font atlas once per glyph
@@ -279,6 +303,8 @@ class GameAssets {
 #endif
     std::size_t page_cache_bytes_ = 0, page_cache_clock_ = 0;
     std::vector<std::uint32_t> page_buffer_;
+    mutable std::vector<std::uint32_t> dsi_sub_pixels_;
+    mutable std::vector<std::uint16_t> dsi_sub_pixels_u16_;
     struct RegionKeyHash {
         std::size_t operator()(const std::array<int, 5> &key) const noexcept {
             std::size_t hash = 0;
@@ -303,12 +329,25 @@ class GameAssets {
     bool page_dimensions(int id, int &width, int &height);
 #if REGML_WII
     bool ensure_wii_gpu_page(int page_id, std::uint64_t page_key, int &page_w, int &page_h);
+#elif REGML_DSI
+    bool ensure_dsi_gpu_page(int page_id, std::uint64_t page_key, int &page_w, int &page_h);
+    bool read_dsi_texpack_region_rgb5a1(int page_id,
+                                          int rx,
+                                          int ry,
+                                          int rw,
+                                          int rh,
+                                          std::vector<std::uint16_t> &out);
+    bool read_dsi_texpack_region(int page_id,
+                                 int rx,
+                                 int ry,
+                                 int rw,
+                                 int rh,
+                                 std::vector<std::uint32_t> &out);
 #endif
     Page &load_page(int id);
     void release_scratch_page() noexcept;
     void release_scratch_region() noexcept;
     void release_page_pixels(int id, const Page &page) noexcept;
-    void evict_cpu_caches() noexcept;
     void blit(Canvas &canvas,
               const Region &r,
               double x,

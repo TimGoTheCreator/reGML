@@ -212,7 +212,7 @@ struct ArrayValue {
         }
 
       private:
-#if REGML_WII || REGML_LOW_MEMORY
+#if REGML_WII || REGML_DSI || REGML_LOW_MEMORY
         static constexpr std::size_t dense_index_limit_ = 262144;
 #else
         static constexpr std::size_t dense_index_limit_ = 1'000'000;

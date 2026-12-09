@@ -135,6 +135,110 @@ std::string_view type_name(DataType type) noexcept {
     }
     return "?";
 }
+Instruction decode_one(BinaryView code,
+                       std::size_t offset,
+                       std::size_t total_size,
+                       std::uint8_t version,
+                       std::size_t base_offset) {
+    if (version != 15 && version != 16 && version != 17)
+        throw Error(ErrorKind::unsupported, "instruction decoding currently supports bytecode 15, 16, and 17",
+                    code.origin());
+    const std::size_t local = offset - base_offset;
+    Instruction ins;
+    ins.offset = static_cast<std::uint32_t>(offset);
+    ins.word = code.u32(local);
+    if (!known_opcode(ins.opcode()))
+        throw Error(ErrorKind::unsupported, "unknown bytecode opcode " + std::to_string(ins.word >> 24),
+                    code.origin() + offset);
+    ins.type1 = static_cast<DataType>((ins.word >> 16) & 0xf);
+    switch (ins.opcode()) {
+    case Opcode::push_i:
+        if (static_cast<std::uint8_t>((ins.word >> 16) & 0xff) != 15)
+            throw Error(ErrorKind::unsupported, "pushi with unexpected operand type",
+                        code.origin() + offset);
+        ins.set_immediate(static_cast<std::int32_t>(
+            regml::bit_cast<std::int16_t>(static_cast<std::uint16_t>(ins.word))));
+        break;
+    case Opcode::push:
+    case Opcode::push_local:
+    case Opcode::push_global:
+    case Opcode::push_builtin: {
+        const auto full_type = static_cast<DataType>((ins.word >> 16) & 0xff);
+        ins.type1 = full_type;
+        switch (full_type) {
+        case DataType::real:
+            ins.size = 12;
+            ins.set_immediate(code.f64(local + 4));
+            break;
+        case DataType::float32:
+            ins.size = 8;
+            ins.set_immediate(regml::bit_cast<float>(code.u32(local + 4)));
+            break;
+        case DataType::int32:
+            ins.size = 8;
+            ins.set_immediate(code.i32(local + 4));
+            break;
+        case DataType::int64:
+            ins.size = 12;
+            ins.set_immediate(code.i64(local + 4));
+            break;
+        case DataType::variable:
+        case DataType::string:
+            ins.size = 8;
+            ins.set_operand(code.u32(local + 4));
+            break;
+        case DataType::int16:
+            ins.set_immediate(static_cast<std::int32_t>(code.i16(local)));
+            break;
+        default:
+            throw Error(ErrorKind::unsupported, "unsupported push operand type", code.origin() + local);
+        }
+        break;
+    }
+    case Opcode::pop:
+        if (ins.type1 != DataType::int16) {
+            ins.size = 8;
+            ins.set_operand(code.u32(local + 4));
+        }
+        break;
+    case Opcode::call:
+        ins.size = 8;
+        ins.set_operand(code.u32(local + 4));
+        break;
+    case Opcode::extended:
+        if (static_cast<DataType>((ins.word >> 16) & 0xff) == DataType::int32) {
+            ins.size = 8;
+            ins.set_immediate(code.i32(local + 4));
+        }
+        break;
+    case Opcode::branch:
+    case Opcode::branch_true:
+    case Opcode::branch_false:
+    case Opcode::push_env:
+    case Opcode::pop_env: {
+        const auto encoded = ins.word & 0xffffff;
+        if (ins.opcode() == Opcode::pop_env && encoded == 0xf00000) {
+            ins.set_environment_exit();
+            break;
+        }
+        // signed 23bit displacement in words, relative to (this) instruction
+        if ((encoded & 0x800000) != 0)
+            throw Error(ErrorKind::malformed, "invalid branch sign encoding", code.origin() + offset);
+        auto words = static_cast<std::int64_t>(encoded & 0x7fffff);
+        if ((encoded & 0x400000) != 0)
+            words -= 0x800000;
+        const auto target = static_cast<std::int64_t>(offset) + words * 4;
+        if (target < 0 || static_cast<std::uint64_t>(target) > total_size)
+            throw Error(ErrorKind::malformed, "branch leaves code range", code.origin() + offset);
+        ins.set_operand(static_cast<std::uint32_t>(target));
+        break;
+    }
+    default:
+        break;
+    }
+    code.require(local, ins.size);
+    return ins;
+}
 Program decode(BinaryView code, std::uint8_t version, DecodeLimits limits) {
     if (version != 15 && version != 16 && version != 17)
         throw Error(ErrorKind::unsupported, "instruction decoding currently supports bytecode 15, 16, and 17",
@@ -155,99 +259,7 @@ Program decode(BinaryView code, std::uint8_t version, DecodeLimits limits) {
         if (program.instructions.size() >= limits.max_instructions)
             throw Error(ErrorKind::unsupported, "instruction count exceeds configured limit",
                         code.origin() + offset);
-        Instruction ins;
-        ins.offset = static_cast<std::uint32_t>(offset);
-        ins.word = code.u32(offset);
-        if (!known_opcode(ins.opcode()))
-            throw Error(ErrorKind::unsupported, "unknown bytecode opcode " + std::to_string(ins.word >> 24),
-                        code.origin() + offset);
-        ins.type1 = static_cast<DataType>((ins.word >> 16) & 0xf);
-        switch (ins.opcode()) {
-        case Opcode::push_i:
-            if (static_cast<std::uint8_t>((ins.word >> 16) & 0xff) != 15)
-                throw Error(ErrorKind::unsupported, "pushi with unexpected operand type",
-                            code.origin() + offset);
-            ins.set_immediate(static_cast<std::int32_t>(
-                regml::bit_cast<std::int16_t>(static_cast<std::uint16_t>(ins.word))));
-            break;
-        case Opcode::push:
-        case Opcode::push_local:
-        case Opcode::push_global:
-        case Opcode::push_builtin: {
-            const auto full_type = static_cast<DataType>((ins.word >> 16) & 0xff);
-            ins.type1 = full_type;
-            switch (full_type) {
-            case DataType::real:
-                ins.size = 12;
-                ins.set_immediate(code.f64(offset + 4));
-                break;
-            case DataType::float32:
-                ins.size = 8;
-                ins.set_immediate(regml::bit_cast<float>(code.u32(offset + 4)));
-                break;
-            case DataType::int32:
-                ins.size = 8;
-                ins.set_immediate(code.i32(offset + 4));
-                break;
-            case DataType::int64:
-                ins.size = 12;
-                ins.set_immediate(code.i64(offset + 4));
-                break;
-            case DataType::variable:
-            case DataType::string:
-                ins.size = 8;
-                ins.set_operand(code.u32(offset + 4));
-                break;
-            case DataType::int16:
-                ins.set_immediate(static_cast<std::int32_t>(code.i16(offset)));
-                break;
-            default:
-                throw Error(ErrorKind::unsupported, "unsupported push operand type", code.origin() + offset);
-            }
-            break;
-        }
-        case Opcode::pop:
-            if (ins.type1 != DataType::int16) {
-                ins.size = 8;
-                ins.set_operand(code.u32(offset + 4));
-            }
-            break;
-        case Opcode::call:
-            ins.size = 8;
-            ins.set_operand(code.u32(offset + 4));
-            break;
-        case Opcode::extended:
-            if (static_cast<DataType>((ins.word >> 16) & 0xff) == DataType::int32) {
-                ins.size = 8;
-                ins.set_immediate(code.i32(offset + 4));
-            }
-            break;
-        case Opcode::branch:
-        case Opcode::branch_true:
-        case Opcode::branch_false:
-        case Opcode::push_env:
-        case Opcode::pop_env: {
-            const auto encoded = ins.word & 0xffffff;
-            if (ins.opcode() == Opcode::pop_env && encoded == 0xf00000) {
-                ins.set_environment_exit();
-                break;
-            }
-            // signed 23bit displacement in words, relative to (this) instruction
-            if ((encoded & 0x800000) != 0)
-                throw Error(ErrorKind::malformed, "invalid branch sign encoding", code.origin() + offset);
-            auto words = static_cast<std::int64_t>(encoded & 0x7fffff);
-            if ((encoded & 0x400000) != 0)
-                words -= 0x800000;
-            const auto target = static_cast<std::int64_t>(offset) + words * 4;
-            if (target < 0 || static_cast<std::uint64_t>(target) > code.size())
-                throw Error(ErrorKind::malformed, "branch leaves code range", code.origin() + offset);
-            ins.set_operand(static_cast<std::uint32_t>(target));
-            break;
-        }
-        default:
-            break;
-        }
-        code.require(offset, ins.size);
+        const Instruction ins = decode_one(code, offset, code.size(), version);
         if (limits.build_index)
             program.index_by_word[offset / 4] = static_cast<std::uint32_t>(program.instructions.size());
         program.instructions.push_back(ins);

@@ -141,5 +141,10 @@ struct DecodeLimits {
     std::size_t max_instructions = 1'000'000;
     bool build_index = true;
 };
+Instruction decode_one(BinaryView code,
+                       std::size_t code_offset,
+                       std::size_t total_size,
+                       std::uint8_t bytecode_version,
+                       std::size_t base_offset = 0);
 Program decode(BinaryView code, std::uint8_t bytecode_version, DecodeLimits limits = {});
 } // namespace regml

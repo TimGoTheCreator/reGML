@@ -91,9 +91,6 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
         instruction_index = *entry;
     }
     while (pc != program.byte_length) {
-        if (instruction_index >= program.instructions.size() ||
-            program.instructions[instruction_index].offset != pc)
-            throw Error(ErrorKind::vm, "program counter is not an instruction boundary", program.origin + pc);
         const auto &ins = program.instructions[instruction_index];
         const auto absolute = program.origin + pc;
         if (result.instructions_executed >= options.instruction_budget)
@@ -187,9 +184,9 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
             if (ins.type1 == DataType::int16)
                 throw Error(ErrorKind::unsupported, "stack swap pop variant is not implemented", absolute);
             const auto &binding = variable_binding();
-            const auto value = pop();
+            auto value = pop();
             check_type(value, ins.type1);
-            variable_store(binding).insert_or_assign(binding.name, value);
+            variable_store(binding).insert_or_assign(binding.name, std::move(value));
             break;
         }
         case Opcode::call: {
@@ -204,8 +201,10 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
             PooledValueVector arguments_guard(count);
             auto &arguments = arguments_guard.vec;
             // argument zero sits at the top of the stack
-            for (std::size_t i = 0; i < count; ++i)
-                arguments.push_back(pop());
+            for (std::size_t i = 0; i < count; ++i) {
+                arguments.push_back(std::move(stack.back()));
+                stack.pop_back();
+            }
             try {
                 push(context.call_builtin(function->second, arguments));
             } catch (const Error &error) {
@@ -216,12 +215,12 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
             break;
         }
         case Opcode::conv: {
-            const auto value = pop();
+            auto value = pop();
             check_type(value, ins.type1);
             if (ins.type1 == ins.type2())
-                push(value);
+                push(std::move(value));
             else if (ins.type2() == DataType::variable)
-                push(value);
+                push(std::move(value));
             else if (ins.type1 == DataType::variable &&
                      (ins.type2() == DataType::real || ins.type2() == DataType::float32))
                 push(value_number(value));
@@ -326,6 +325,24 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
                     }
                     break;
                 }
+                if (ins.opcode() == Opcode::cmp &&
+                    std::holds_alternative<std::int32_t>(left) &&
+                    std::holds_alternative<std::int32_t>(right)) {
+                    const auto a = std::get<std::int32_t>(left);
+                    const auto b = std::get<std::int32_t>(right);
+                    bool res = false;
+                    switch (ins.comparison()) {
+                    case 1: res = a < b; break;
+                    case 2: res = a <= b; break;
+                    case 3: res = a == b; break;
+                    case 4: res = a != b; break;
+                    case 5: res = a >= b; break;
+                    case 6: res = a > b; break;
+                    default: throw Error(ErrorKind::malformed, "unknown comparison kind", absolute);
+                    }
+                    push(res);
+                    break;
+                }
                 const auto a = value_number(left);
                 const auto b = value_number(right);
                 if (ins.opcode() == Opcode::cmp)
@@ -352,9 +369,19 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
             if (ins.type1 == DataType::int32) {
                 const auto a = static_cast<std::int64_t>(std::get<std::int32_t>(left));
                 const auto b = static_cast<std::int64_t>(std::get<std::int32_t>(right));
-                if (ins.opcode() == Opcode::cmp)
-                    push(compare(static_cast<double>(a), static_cast<double>(b), ins.comparison(), absolute));
-                else if (ins.opcode() == Opcode::add)
+                if (ins.opcode() == Opcode::cmp) {
+                    bool res = false;
+                    switch (ins.comparison()) {
+                    case 1: res = a < b; break;
+                    case 2: res = a <= b; break;
+                    case 3: res = a == b; break;
+                    case 4: res = a != b; break;
+                    case 5: res = a >= b; break;
+                    case 6: res = a > b; break;
+                    default: throw Error(ErrorKind::malformed, "unknown comparison kind", absolute);
+                    }
+                    push(res);
+                } else if (ins.opcode() == Opcode::add)
                     push(narrow(a + b));
                 else if (ins.opcode() == Opcode::sub)
                     push(narrow(a - b));
@@ -447,9 +474,9 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
             break;
         }
         case Opcode::ret: {
-            const auto value = pop();
+            auto value = pop();
             check_type(value, ins.type1);
-            result.returned = value;
+            result.returned = std::move(value);
             return result;
         }
         case Opcode::exit:
@@ -461,8 +488,13 @@ VmResult execute(const Program &program, ExecutionContext &context, VmOptions op
                         absolute);
         }
         if (next == pc + ins.size) {
-            if (next != program.byte_length)
+            if (next != program.byte_length) {
                 ++instruction_index;
+                if (instruction_index >= program.instructions.size() ||
+                    program.instructions[instruction_index].offset != next)
+                    throw Error(ErrorKind::vm, "program counter is not an instruction boundary",
+                                program.origin + next);
+            }
         } else if (next != program.byte_length) {
             const auto target = program.instruction_at(next);
             if (!target || *target >= program.instructions.size())

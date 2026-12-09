@@ -95,6 +95,9 @@ class GameAudio {
     std::vector<std::size_t> embedded_;
     std::unordered_map<int, AudioGroup> audio_groups_;
     std::unordered_set<int> missing_audio_groups_;
+#if REGML_DSI
+    std::unordered_set<int> dsi_loaded_groups_;
+#endif
     std::vector<Sound> sounds_;
     std::unordered_map<int, Sound> stream_sounds_;
     std::unordered_map<int, Voice> voices_;

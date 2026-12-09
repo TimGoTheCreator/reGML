@@ -27,6 +27,10 @@
 #include "platform/wii/gpu.hpp"
 #include "platform/wii/host.hpp"
 #endif
+#if REGML_DSI
+#include "platform/dsi/gpu.hpp"
+#include <nds.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -69,6 +73,16 @@ template <class Map, class Key> auto heterogeneous_find(Map &map, const Key &key
     return map.end();
 }
 
+bool has_device_prefix(std::string_view path) noexcept {
+    const auto colon = path.find(':');
+    const auto separator = path.find_first_of("/\\");
+    return colon != std::string_view::npos && (separator == std::string_view::npos || colon < separator);
+}
+
+bool is_absolute_or_device_path(const std::filesystem::path &path, std::string_view raw) {
+    return path.is_absolute() || has_device_prefix(raw);
+}
+
 struct GameChangeRequested {};
 
 #if REGML_WII || REGML_LOW_MEMORY
@@ -102,6 +116,10 @@ template <class Factory> auto load_stage(std::string_view name, Factory factory)
 #endif
 #if REGML_WIIU
     wiiu_load_trace(std::string("begin:") + std::string(name));
+#endif
+#if REGML_DSI
+    std::printf("Stage: %.*s\n", static_cast<int>(name.size()), name.data());
+    std::fflush(stdout);
 #endif
     try {
         return factory();
@@ -142,6 +160,8 @@ int scope_number(const Value &v) {
 std::filesystem::path default_save_root() {
 #if REGML_WIIU
     return wiiu_save_directory();
+#elif REGML_DSI
+    return "sd:/reGML/saves";
 #else
     return std::filesystem::current_path() / "build" / "saves";
 #endif
@@ -375,14 +395,82 @@ struct SpatialCellMembership {
     std::size_t slot = 0;
 };
 struct Instance {
+    struct CachedVars {
+        bool ready = false;
+        std::array<Value *, 12> alarm{};
+        Value *x = nullptr;
+        Value *y = nullptr;
+        Value *xprevious = nullptr;
+        Value *yprevious = nullptr;
+        Value *hspeed = nullptr;
+        Value *vspeed = nullptr;
+        Value *friction = nullptr;
+        Value *gravity = nullptr;
+        Value *gravity_direction = nullptr;
+        Value *speed = nullptr;
+        Value *direction = nullptr;
+        Value *path_index = nullptr;
+        Value *visible = nullptr;
+        Value *layer = nullptr;
+        Value *depth = nullptr;
+        Value *sprite_index = nullptr;
+        Value *mask_index = nullptr;
+        Value *image_index = nullptr;
+        Value *image_speed = nullptr;
+        Value *image_xscale = nullptr;
+        Value *image_yscale = nullptr;
+        Value *image_angle = nullptr;
+        Value *image_blend = nullptr;
+        Value *image_alpha = nullptr;
+    };
     int id = 0, object = 0;
     std::size_t references = 0;
     std::size_t spatial_order = 0;
     std::uint32_t spatial_query_generation = 0;
     bool alive = true, outside_room = false, deactivated = false, manual_depth = false, destroying = false;
-    bool spatial_large = false;
+    bool spatial_large = false, frame_visible = false;
     VariableStore vars;
+    CachedVars cached_vars;
     std::vector<SpatialCellMembership> spatial_cells;
+
+    CachedVars &ensure_cached_vars() {
+        if (!cached_vars.ready) {
+            static constexpr std::array<std::string_view, 12> alarm_names = {
+                "alarm[0]", "alarm[1]", "alarm[2]", "alarm[3]", "alarm[4]",  "alarm[5]",
+                "alarm[6]", "alarm[7]", "alarm[8]", "alarm[9]", "alarm[10]", "alarm[11]"};
+            for (std::size_t a = 0; a < 12; ++a)
+                cached_vars.alarm[a] = &vars.at(alarm_names[a]);
+            cached_vars.x = &vars.at("x");
+            cached_vars.y = &vars.at("y");
+            cached_vars.xprevious = &vars.at("xprevious");
+            cached_vars.yprevious = &vars.at("yprevious");
+            cached_vars.hspeed = &vars.at("hspeed");
+            cached_vars.vspeed = &vars.at("vspeed");
+            cached_vars.friction = &vars.at("friction");
+            cached_vars.gravity = &vars.at("gravity");
+            cached_vars.gravity_direction = &vars.at("gravity_direction");
+            cached_vars.speed = &vars.at("speed");
+            cached_vars.direction = &vars.at("direction");
+            cached_vars.path_index = &vars.at("path_index");
+            cached_vars.visible = &vars.at("visible");
+            cached_vars.layer = &vars.at("layer");
+            cached_vars.depth = &vars.at("depth");
+            cached_vars.sprite_index = &vars.at("sprite_index");
+            cached_vars.mask_index = &vars.at("mask_index");
+            cached_vars.image_index = &vars.at("image_index");
+            cached_vars.image_speed = &vars.at("image_speed");
+            cached_vars.image_xscale = &vars.at("image_xscale");
+            cached_vars.image_yscale = &vars.at("image_yscale");
+            cached_vars.image_angle = &vars.at("image_angle");
+            cached_vars.image_blend = &vars.at("image_blend");
+            cached_vars.image_alpha = &vars.at("image_alpha");
+            cached_vars.ready = true;
+        }
+        return cached_vars;
+    }
+    const Value &cached_or(const Value *cached, std::string_view key) const {
+        return cached ? *cached : vars.at(key);
+    }
 };
 using InstancePtr = regml::IntrusivePtr<Instance>;
 struct GameBuffer {
@@ -707,6 +795,11 @@ struct GameSession::Impl {
     std::vector<DrawEntry> draw_entries;
     std::vector<LayerVisualEntry> layer_visuals;
     std::vector<ParticleVisualEntry> particle_visuals;
+    std::vector<std::array<int, 3>> active_particle_streams;
+    std::vector<int> automatic_particle_systems;
+    std::vector<int> due_callbacks;
+    std::vector<std::pair<LayerVisualEntry, double>> layer_visual_times;
+    std::unordered_map<int, double> draw_object_times;
     struct SavedRoom {
         std::vector<InstancePtr> instances;
         VariableStore engine;
@@ -826,24 +919,128 @@ struct GameSession::Impl {
             return (*this)(stored, query);
         }
     };
-    struct DynamicMap : std::unordered_map<std::string, DynamicValue, DynamicMapHash, DynamicMapEqual> {
-        using Base = std::unordered_map<std::string, DynamicValue, DynamicMapHash, DynamicMapEqual>;
+    struct DynamicMap {
+        struct Entry {
+            bool alive = false;
+            bool string_key = false;
+            std::variant<PackageString, std::shared_ptr<std::string>> key;
+            DynamicValue second;
 
-        DynamicMap() { this->max_load_factor(1.5f); }
+            [[nodiscard]] std::string_view key_view() const noexcept {
+                if (const auto *pkg = std::get_if<PackageString>(&key))
+                    return pkg->value;
+                const auto *str = std::get_if<std::shared_ptr<std::string>>(&key);
+                return (str && *str) ? std::string_view(**str) : std::string_view{};
+            }
+            [[nodiscard]] std::string prefixed_key() const {
+                const auto kv = key_view();
+                std::string out;
+                out.reserve(kv.size() + 2);
+                out.append(string_key ? "s:" : "n:");
+                out.append(kv);
+                return out;
+            }
+        };
+        std::deque<Entry> entries;
+        std::vector<std::int32_t> buckets;
+        std::size_t live_count = 0;
 
-        bool set(DynamicMapKeyView key, const Value &value, bool only_if_absent) {
-            if (const auto found = heterogeneous_find(*this, key); found != this->end()) {
+        [[nodiscard]] std::size_t size() const noexcept { return live_count; }
+        void clear() noexcept {
+            entries.clear();
+            buckets.clear();
+            live_count = 0;
+        }
+        void rehash(std::size_t new_bucket_count) {
+            if (live_count < entries.size()) {
+                std::deque<Entry> compacted;
+                for (auto &e : entries)
+                    if (e.alive)
+                        compacted.push_back(std::move(e));
+                entries = std::move(compacted);
+            }
+            buckets.assign(new_bucket_count, -1);
+            const std::size_t mask = new_bucket_count - 1;
+            for (std::size_t idx = 0; idx < entries.size(); ++idx) {
+                const std::size_t h = DynamicMapHash{}(DynamicMapKeyView{entries[idx].string_key, entries[idx].key_view()});
+                std::size_t slot = h & mask;
+                while (buckets[slot] >= 0)
+                    slot = (slot + 1) & mask;
+                buckets[slot] = static_cast<std::int32_t>(idx);
+            }
+        }
+        [[nodiscard]] const Entry *find_entry(DynamicMapKeyView key) const noexcept {
+            if (buckets.empty())
+                return nullptr;
+            const std::size_t mask = buckets.size() - 1;
+            std::size_t slot = DynamicMapHash{}(key) & mask;
+            for (;;) {
+                const std::int32_t idx = buckets[slot];
+                if (idx == -1)
+                    return nullptr;
+                if (idx >= 0) {
+                    const auto &e = entries[static_cast<std::size_t>(idx)];
+                    if (e.alive && e.string_key == key.string_key && e.key_view() == key.value)
+                        return &e;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        [[nodiscard]] Entry *find_entry(DynamicMapKeyView key) noexcept {
+            return const_cast<Entry *>(static_cast<const DynamicMap *>(this)->find_entry(key));
+        }
+        bool set(DynamicMapKeyView key, const Value &value, bool only_if_absent, const Value *raw_key = nullptr) {
+            if (auto *found = find_entry(key)) {
                 if (!only_if_absent)
                     found->second = DynamicValue(value);
                 return false;
             }
-
-            std::string stored_key;
-            stored_key.reserve(key.value.size() + 2);
-            stored_key.append(key.string_key ? "s:" : "n:");
-            stored_key.append(key.value);
-            this->emplace(std::move(stored_key), DynamicValue(value));
+            if (buckets.empty() || (entries.size() + 1) * 4 >= buckets.size() * 3) {
+                std::size_t next_cap = buckets.empty() ? 16 : buckets.size();
+                if ((live_count + 1) * 4 >= next_cap * 3)
+                    next_cap *= 2;
+                rehash(next_cap);
+            }
+            Entry entry;
+            entry.alive = true;
+            entry.string_key = key.string_key;
+            if (raw_key && std::holds_alternative<PackageString>(*raw_key))
+                entry.key = std::get<PackageString>(*raw_key);
+            else
+                entry.key = std::make_shared<std::string>(key.value);
+            entry.second = DynamicValue(value);
+            const std::size_t new_idx = entries.size();
+            entries.push_back(std::move(entry));
+            const std::size_t mask = buckets.size() - 1;
+            std::size_t slot = DynamicMapHash{}(key) & mask;
+            while (buckets[slot] >= 0)
+                slot = (slot + 1) & mask;
+            buckets[slot] = static_cast<std::int32_t>(new_idx);
+            ++live_count;
             return true;
+        }
+        std::size_t erase(DynamicMapKeyView key) noexcept {
+            if (buckets.empty())
+                return 0;
+            const std::size_t mask = buckets.size() - 1;
+            std::size_t slot = DynamicMapHash{}(key) & mask;
+            for (;;) {
+                const std::int32_t idx = buckets[slot];
+                if (idx == -1)
+                    return 0;
+                if (idx >= 0) {
+                    auto &e = entries[static_cast<std::size_t>(idx)];
+                    if (e.alive && e.string_key == key.string_key && e.key_view() == key.value) {
+                        e.alive = false;
+                        e.key = PackageString{};
+                        e.second = DynamicValue{};
+                        buckets[slot] = -2;
+                        --live_count;
+                        return 1;
+                    }
+                }
+                slot = (slot + 1) & mask;
+            }
         }
     };
     std::unordered_map<int, DynamicMap> maps;
@@ -963,8 +1160,9 @@ struct GameSession::Impl {
         std::vector<Value> stack, arguments;
         std::vector<InstancePtr> targets;
         std::vector<DataType> stack_types;
-        std::array<VariableCacheEntry, 64> variable_cache{};
-        std::array<BranchCacheEntry, 8> branch_cache{};
+        std::array<VariableCacheEntry, 256> variable_cache{};
+        std::array<BranchCacheEntry, 64> branch_cache{};
+        std::size_t branch_cache_code = std::numeric_limits<std::size_t>::max();
         std::uint32_t variable_cache_generation = 0;
         struct Environment {
             InstancePtr saved, saved_other;
@@ -975,8 +1173,19 @@ struct GameSession::Impl {
         };
         std::vector<Environment> environments;
         std::size_t environment_count = 0;
+#if REGML_DSI
+        std::size_t stream_code = std::numeric_limits<std::size_t>::max();
+        std::vector<std::uint8_t> stream_window;
+        std::size_t stream_window_offset = 0;
+        std::vector<Instruction> stream_cache;
+#endif
     };
-    std::array<VmScratch, 128> vm_scratch;
+    std::deque<VmScratch> vm_scratch;
+    VmScratch &scratch_at(std::size_t idx) {
+        if (idx >= vm_scratch.size())
+            vm_scratch.resize(idx + 1);
+        return vm_scratch[idx];
+    }
     std::filesystem::path game_dir, package_path;
     std::optional<std::uint32_t> fixed_seed;
     std::optional<std::filesystem::path> pending_game_change;
@@ -1024,6 +1233,17 @@ struct GameSession::Impl {
             target.enable_gpu_surface();
         if (target.gpu_surface_id() != 0)
             gx2::gx2_gpu_surface_bind(target.gpu_surface_id(), target.width(), target.height());
+#elif REGML_DSI
+        if (!canvas.gpu_target())
+            return;
+        if (&target == &canvas) {
+            dsi_gpu_set_viewport(canvas.width(), canvas.height());
+            return;
+        }
+        if (target.gpu_surface_id() == 0)
+            target.enable_gpu_surface();
+        if (target.gpu_surface_id() != 0)
+            dsi_gpu_surface_bind(target.gpu_surface_id(), target.width(), target.height());
 #else
         (void)target;
 #endif
@@ -1048,7 +1268,7 @@ struct GameSession::Impl {
                             [&] {
                                 if (gmrt_project)
                                     return GameAssets(package, *gmrt_project);
-                                return GameAssets(package);
+                                return GameAssets(package, path.parent_path());
                             })),
           audio(load_stage("audio metadata", [&] { return GameAudio(package, path.parent_path()); })),
           game_dir(path.parent_path()), package_path(path), fixed_seed(seed) {
@@ -1120,10 +1340,28 @@ struct GameSession::Impl {
                   {"mouse_y", 0.0},
                   {"mouse_button", std::int32_t{0}}};
         load_stage("global initialization", [&] {
+#if REGML_DSI
+            std::printf("glob count=%zu\n", global_initializers.size());
+            std::fflush(stdout);
+            for (std::size_t gi = 0; gi < global_initializers.size(); ++gi) {
+                if ((gi & 127) == 0) {
+                    std::printf("glob %zu/%zu\n", gi, global_initializers.size());
+                    std::fflush(stdout);
+                }
+                execute(global_initializers[gi], {}, {});
+                if ((gi & 15) == 15)
+                    linked.release_programs();
+            }
+#else
             for (const int code : global_initializers)
                 execute(code, {}, {});
+#endif
             return true;
         });
+#if REGML_DSI
+        std::printf("Stage: ready\n");
+        std::fflush(stdout);
+#endif
         // A direct room start skips the game's title/menu flow, where Deltarune
         // normally initializes its language selection before room Create events.
         // Keep the debugging shortcut deterministic and usable with an empty save.
@@ -1136,7 +1374,7 @@ struct GameSession::Impl {
             globals.try_emplace("savedata_async_id", std::int32_t{-1});
             globals.try_emplace("lang", std::string("en"));
             globals.try_emplace("debug", false);
-#if REGML_WIIU || REGML_WII
+#if REGML_WIIU || REGML_WII || REGML_DSI
             globals.try_emplace("is_console", true);
 #else
             globals.try_emplace("is_console", false);
@@ -1456,7 +1694,7 @@ struct GameSession::Impl {
         }
     }
     bool ensure_gpu_shader_compiled(int shader) {
-#if REGML_WII
+#if REGML_WII || REGML_DSI
         (void)shader;
         return false;
 #elif REGML_GLMODERN
@@ -1481,7 +1719,7 @@ struct GameSession::Impl {
 #endif
     }
     bool shader_is_supported(int shader) {
-#if REGML_WII
+#if REGML_WII || REGML_DSI
         if (canvas.gpu_target())
             return false;
 #elif REGML_GLMODERN || REGML_GX2
@@ -1502,7 +1740,7 @@ struct GameSession::Impl {
         }
     }
     void configure_shader(Canvas &target) {
-#if REGML_WII
+#if REGML_WII || REGML_DSI
         if (target.gpu_target()) {
             target.pixel_shader(nullptr);
             return;
@@ -1582,6 +1820,25 @@ struct GameSession::Impl {
     std::vector<std::size_t> list(std::size_t at, const Chunk &c) const {
         if (at < c.data_offset || at > c.data_offset + c.size || c.data_offset + c.size - at < 4)
             throw Error(ErrorKind::malformed, "resource list outside chunk", at);
+#if REGML_DSI
+        if (c.size > 1024 * 1024) {
+            const auto hdr = package.read_bytes(at, 4);
+            const auto count = static_cast<std::size_t>(BinaryView(hdr, at).u32(0));
+            if (count > 1'000'000 || count > (c.data_offset + c.size - at - 4) / 4)
+                throw Error(ErrorKind::malformed, "invalid resource list", at);
+            const auto raw = package.read_bytes(at + 4, count * 4);
+            const BinaryView data(raw, at + 4);
+            std::vector<std::size_t> out;
+            out.reserve(count);
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto p = data.u32(i * 4);
+                if (p < c.data_offset || p >= c.data_offset + c.size)
+                    throw Error(ErrorKind::malformed, "resource pointer outside chunk", at + 4 + i * 4);
+                out.push_back(p);
+            }
+            return out;
+        }
+#endif
         const auto &bytes = load_chunk(c);
         const BinaryView data(bytes, c.data_offset);
         const auto local = at - c.data_offset;
@@ -1607,8 +1864,20 @@ struct GameSession::Impl {
     BinaryView record(std::size_t at, const Chunk &c, std::size_t length) const {
         if (at < c.data_offset || at > c.data_offset + c.size || length > c.data_offset + c.size - at)
             throw Error(ErrorKind::malformed, "resource record outside chunk", at);
+#if REGML_DSI
+        if (c.size > 1024 * 1024) {
+            auto &slot = dsi_record_ring_[dsi_record_slot_];
+            dsi_record_slot_ = (dsi_record_slot_ + 1) & 7;
+            slot = package.read_bytes(at, length);
+            return BinaryView(slot, at);
+        }
+#endif
         return BinaryView(load_chunk(c), c.data_offset).slice(at - c.data_offset, length);
     }
+#if REGML_DSI
+    mutable std::array<std::vector<std::uint8_t>, 8> dsi_record_ring_;
+    mutable std::size_t dsi_record_slot_ = 0;
+#endif
     void code_valid(int id, std::size_t offset) const {
         const auto code_count = linked.shared_code ? linked.code_to_program.size() : linked.programs.size();
         if (id < -1 || (id >= 0 && static_cast<std::size_t>(id) >= code_count))
@@ -1908,8 +2177,35 @@ struct GameSession::Impl {
                 object.step_owners[static_cast<std::size_t>(step)] = find_event_owner(object, {3, step});
             object.draw_owner = find_event_owner(object, {8, 0});
         }
+#if REGML_DSI
+        std::printf("world: OBJT=%zu, reading ROOM headers...\n", objects.size());
+        std::fflush(stdout);
+        const auto room_ptrs = [&] {
+            const auto hdr = package.read_bytes(ro->data_offset, 4);
+            const auto cnt = static_cast<std::size_t>(BinaryView(hdr, ro->data_offset).u32(0));
+            if (cnt > 1'000'000 || cnt > (ro->size - 4) / 4)
+                throw Error(ErrorKind::malformed, "invalid resource list", ro->data_offset);
+            const auto raw = package.read_bytes(ro->data_offset + 4, cnt * 4);
+            const BinaryView view(raw, ro->data_offset + 4);
+            std::vector<std::size_t> out;
+            out.reserve(cnt);
+            for (std::size_t i = 0; i < cnt; ++i) {
+                const auto ptr = view.u32(i * 4);
+                if (ptr < ro->data_offset || ptr >= ro->data_offset + ro->size)
+                    throw Error(ErrorKind::malformed, "resource pointer outside chunk", ro->data_offset + 4 + i * 4);
+                out.push_back(ptr);
+            }
+            return out;
+        }();
+        for (auto p : room_ptrs) {
+            if (p + 88 > ro->data_offset + ro->size)
+                throw Error(ErrorKind::malformed, "resource record outside chunk", p);
+            const auto r_bytes = package.read_bytes(p, 88);
+            const BinaryView r(r_bytes, p);
+#else
         for (auto p : list(ro->data_offset, *ro)) {
             const auto r = record(p, *ro, 88);
+#endif
             Room room;
             room.name = package.string_pointer(r.u32(0));
             room.width = r.i32(8);
@@ -1950,7 +2246,15 @@ struct GameSession::Impl {
             return;
         const auto *ro = package.find_chunk("ROOM");
         const auto p = room.source_offset;
+#if REGML_DSI
+        const std::size_t r_len = room.has_layers ? 96 : 88;
+        if (p < ro->data_offset || p > ro->data_offset + ro->size || r_len > ro->data_offset + ro->size - p)
+            throw Error(ErrorKind::malformed, "resource record outside chunk", p);
+        const auto r_buf = package.read_bytes(p, r_len);
+        const BinaryView r(r_buf, p);
+#else
         const auto r = record(p, *ro, room.has_layers ? 96 : 88);
+#endif
         room.views["view_enabled"] = std::int32_t{(r.u32(36) & 1) != 0};
         room.views["view_current"] = std::int32_t{0};
         const auto view_list = list(r.u32(44), *ro);
@@ -1993,7 +2297,16 @@ struct GameSession::Impl {
         if (room.has_layers && r.u32(layer_list_offset)) {
             std::unordered_map<int, int> instance_layers;
             for (const auto layer_offset : list(r.u32(layer_list_offset), *ro)) {
+#if REGML_DSI
+                const std::size_t h_len = has_layer_effects ? 56 : 36;
+                if (layer_offset < ro->data_offset || layer_offset > ro->data_offset + ro->size ||
+                    h_len > ro->data_offset + ro->size - layer_offset)
+                    throw Error(ErrorKind::malformed, "resource record outside chunk", layer_offset);
+                const auto h_buf = package.read_bytes(layer_offset, h_len);
+                const BinaryView header(h_buf, layer_offset);
+#else
                 const auto header = record(layer_offset, *ro, has_layer_effects ? 56 : 36);
+#endif
                 RoomLayer layer;
                 layer.name = package.string_pointer(header.u32(0));
                 layer.id = static_cast<int>(header.u32(4));
@@ -2246,17 +2559,17 @@ struct GameSession::Impl {
         bool valid;
     };
     Bounds bounds(const Instance &i, double x, double y, bool full_sprite = false) const {
-        int id = full_sprite ? -1 : number(i.vars.at("mask_index"));
+        int id = full_sprite ? -1 : number(i.cached_or(i.cached_vars.mask_index, "mask_index"));
         if (id < 0)
-            id = number(i.vars.at("sprite_index"));
+            id = number(i.cached_or(i.cached_vars.sprite_index, "sprite_index"));
         if (id < 0)
             return {x, x, y, y, false};
         const auto &s = assets.sprite(id);
-        const double sx = value_number(i.vars.at("image_xscale")),
-                     sy = value_number(i.vars.at("image_yscale"));
+        const double sx = value_number(i.cached_or(i.cached_vars.image_xscale, "image_xscale")),
+                     sy = value_number(i.cached_or(i.cached_vars.image_yscale, "image_yscale"));
         const int left = full_sprite ? 0 : s.left, right = full_sprite ? s.width : s.right + 1,
                   top = full_sprite ? 0 : s.top, bottom = full_sprite ? s.height : s.bottom + 1;
-        const double a = value_number(i.vars.at("image_angle")) * 3.141592653589793 / 180;
+        const double a = value_number(i.cached_or(i.cached_vars.image_angle, "image_angle")) * 3.141592653589793 / 180;
         if (a == 0) {
             const double x1 = x + (left - s.ox) * sx, x2 = x + (right - s.ox) * sx,
                          y1 = y + (top - s.oy) * sy, y2 = y + (bottom - s.oy) * sy;
@@ -2275,11 +2588,12 @@ struct GameSession::Impl {
         return out;
     }
     Bounds bounds(const Instance &i) const {
-        return bounds(i, value_number(i.vars.at("x")), value_number(i.vars.at("y")));
+        return bounds(i, value_number(i.cached_or(i.cached_vars.x, "x")),
+                      value_number(i.cached_or(i.cached_vars.y, "y")));
     }
     int collision_sprite(const Instance &i) const {
-        const int mask = number(i.vars.at("mask_index"));
-        return mask >= 0 ? mask : number(i.vars.at("sprite_index"));
+        const int mask = number(i.cached_or(i.cached_vars.mask_index, "mask_index"));
+        return mask >= 0 ? mask : number(i.cached_or(i.cached_vars.sprite_index, "sprite_index"));
     }
     struct CollisionMask {
         const GameAssets::Sprite *sprite = nullptr;
@@ -2293,11 +2607,11 @@ struct GameSession::Impl {
         if (id < 0)
             return mask;
         const auto &sprite = assets.sprite(id);
-        const double sx = value_number(i.vars.at("image_xscale")),
-                     sy = value_number(i.vars.at("image_yscale"));
+        const double sx = value_number(i.cached_or(i.cached_vars.image_xscale, "image_xscale")),
+                     sy = value_number(i.cached_or(i.cached_vars.image_yscale, "image_yscale"));
         if (sx == 0 || sy == 0)
             return mask;
-        const double angle = value_number(i.vars.at("image_angle")) * 3.141592653589793 / 180;
+        const double angle = value_number(i.cached_or(i.cached_vars.image_angle, "image_angle")) * 3.141592653589793 / 180;
         mask.sprite = &sprite;
         mask.x = x;
         mask.y = y;
@@ -2306,7 +2620,7 @@ struct GameSession::Impl {
         mask.c = angle == 0 ? 1 : std::cos(angle);
         mask.sn = angle == 0 ? 0 : std::sin(angle);
         if (sprite.precise && sprite.mask_count != 0) {
-            const double frame = value_number(i.vars.at("image_index"));
+            const double frame = value_number(i.cached_or(i.cached_vars.image_index, "image_index"));
             const auto count = static_cast<double>(sprite.mask_count);
             const auto index =
                 static_cast<std::size_t>(std::fmod(std::fmod(std::floor(frame), count) + count, count));
@@ -2338,7 +2652,8 @@ struct GameSession::Impl {
             return false;
         if (!assets.sprite(collision_sprite(a)).precise && !assets.sprite(collision_sprite(b)).precise)
             return true;
-        const double bx = value_number(b.vars.at("x")), by = value_number(b.vars.at("y"));
+        const double bx = value_number(b.cached_or(b.cached_vars.x, "x")),
+                     by = value_number(b.cached_or(b.cached_vars.y, "y"));
         const auto first_mask = collision_mask(a, x, y), second_mask = collision_mask(b, bx, by);
         const int left = static_cast<int>(std::floor(std::max(first.left, second.left))),
                   right = static_cast<int>(std::ceil(std::min(first.right, second.right))),
@@ -2551,6 +2866,7 @@ struct GameSession::Impl {
             if (!instance->alive || instance->object < 0 ||
                 static_cast<std::size_t>(instance->object) >= objects.size())
                 continue;
+            instance->ensure_cached_vars();
             ++collision_target_instance_count;
             const auto box = bounds(*instance);
             if (!box.valid)
@@ -2730,7 +3046,7 @@ struct GameSession::Impl {
             instance_store_owners.erase(&instance->vars);
     }
     std::vector<InstancePtr> &targets(int target, const InstancePtr &self, const InstancePtr &other) {
-        auto &out = depth == 0 ? target_fallback : vm_scratch[depth - 1].targets;
+        auto &out = depth == 0 ? target_fallback : scratch_at(depth - 1).targets;
         out.clear();
         if (target == -1) {
             if (self)
@@ -3087,6 +3403,9 @@ struct GameSession::Impl {
             previous_room.payload_loaded = false;
         }
         wiiu_load_trace("room-payload.begin");
+#if REGML_DSI
+        assets.evict_cpu_caches();
+#endif
         load_room_payload(rooms[static_cast<std::size_t>(id)]);
         wiiu_load_trace("room-payload.end");
         std::unordered_map<std::string, std::vector<std::uint8_t>>{}.swap(load_chunks);
@@ -3212,14 +3531,19 @@ struct GameSession::Impl {
             std::array<std::size_t, 128> &active_programs;
             ~Guard() {
                 --depth;
+#if REGML_DSI
+                if (linked.lazy_programs && linked.decoded_program_bytes > 256 * 1024)
+                    linked.release_programs(std::span<const std::size_t>(active_programs.data(), depth));
+#else
                 if (depth == 0)
                     linked.release_programs();
                 else if (linked.lazy_programs && linked.decoded_program_bytes > 1024 * 1024)
                     linked.release_programs(std::span<const std::size_t>(active_programs.data(), depth));
+#endif
             }
         } guard{depth, linked, active_program_stack};
         if (gmrt_project) {
-            auto &target_scratch = vm_scratch[depth - 1].targets;
+            auto &target_scratch = scratch_at(depth - 1).targets;
             struct TargetScratchGuard {
                 std::vector<InstancePtr> &targets;
                 ~TargetScratchGuard() { targets.clear(); }
@@ -3539,10 +3863,40 @@ struct GameSession::Impl {
             instruction_count += result.instructions_executed;
             return result.returned;
         }
+#if REGML_DSI
+        const auto &skel = linked.program_skeleton(static_cast<std::size_t>(code));
+        const bool streamed = skel.byte_length > 32768;
+        const auto &program =
+            streamed ? skel : linked.program(package, static_cast<std::size_t>(code));
+        auto &scratch_ref = scratch_at(depth - 1);
+        if (streamed) {
+            if (scratch_ref.stream_cache.size() != 512) {
+                scratch_ref.stream_cache.resize(512);
+                scratch_ref.stream_code = std::numeric_limits<std::size_t>::max();
+            }
+            if (scratch_ref.stream_code != static_cast<std::size_t>(code)) {
+                scratch_ref.stream_code = static_cast<std::size_t>(code);
+                for (auto &entry : scratch_ref.stream_cache)
+                    entry.offset = std::numeric_limits<std::uint32_t>::max();
+                scratch_ref.stream_window_offset = 0;
+                scratch_ref.stream_window.clear();
+            }
+        }
+        auto fetch_streamed = [&](std::size_t at) -> const Instruction & {
+            auto &slot = scratch_ref.stream_cache[(at >> 2) & 511];
+            if (slot.offset != at)
+                slot = linked.decode_streamed_instruction(package, static_cast<std::size_t>(code), at,
+                                                          scratch_ref.stream_window,
+                                                          scratch_ref.stream_window_offset);
+            return slot;
+        };
+#else
+        constexpr bool streamed = false;
         const auto &program = linked.program(package, static_cast<std::size_t>(code));
+#endif
         if (program.byte_length == 0)
             return std::monostate{};
-        auto &scratch = vm_scratch[depth - 1];
+        auto &scratch = scratch_at(depth - 1);
         auto &locals = scratch.locals;
         locals.clear();
         if (locals.bucket_count() < 16)
@@ -3594,11 +3948,19 @@ struct GameSession::Impl {
         }
         const auto variable_cache_generation = scratch.variable_cache_generation;
         std::size_t pc = package.code().at(static_cast<std::size_t>(code)).entry_offset;
-        const auto entry_instruction = program.instruction_at(pc);
-        if (!entry_instruction)
-            throw Error(ErrorKind::vm, "code entry is not an instruction boundary", program.origin + pc);
-        std::size_t instruction_index = *entry_instruction;
-        scratch.branch_cache.fill(VmScratch::BranchCacheEntry{});
+        std::size_t instruction_index = 0;
+        if (!streamed) {
+            const auto entry_instruction = program.instruction_at(pc);
+            if (!entry_instruction)
+                throw Error(ErrorKind::vm, "code entry is not an instruction boundary", program.origin + pc);
+            instruction_index = *entry_instruction;
+        } else if (pc >= program.byte_length) {
+            throw Error(ErrorKind::vm, "code entry is out of range", program.origin + pc);
+        }
+        if (scratch.branch_cache_code != static_cast<std::size_t>(code)) {
+            scratch.branch_cache.fill(VmScratch::BranchCacheEntry{});
+            scratch.branch_cache_code = static_cast<std::size_t>(code);
+        }
         const auto instruction_at = [&](std::size_t offset) -> std::optional<std::size_t> {
             if constexpr (build_instruction_index) {
                 return program.instruction_at(offset);
@@ -3606,7 +3968,7 @@ struct GameSession::Impl {
                 if (offset > std::numeric_limits<std::uint32_t>::max())
                     return program.instruction_at(offset);
                 const auto cache_offset = static_cast<std::uint32_t>(offset);
-                auto &cached = scratch.branch_cache[(offset / 4) % scratch.branch_cache.size()];
+                auto &cached = scratch.branch_cache[(offset >> 2) & 63U];
                 if (cached.offset == cache_offset)
                     return cached.instruction_index;
                 const auto found = program.instruction_at(offset);
@@ -3657,7 +4019,11 @@ struct GameSession::Impl {
                 if ((event_budget & 63U) == 0 && event_budget > 20'000'000)
                     throw Error(ErrorKind::vm, "event instruction budget exhausted", program.origin + pc);
                 ++executed_in_code;
+#if REGML_DSI
+                const auto &ins = streamed ? fetch_streamed(pc) : program.instructions[instruction_index];
+#else
                 const auto &ins = program.instructions[instruction_index];
+#endif
                 const auto opcode = ins.opcode();
 #if REGML_WIIU
                 if (!event_stack.empty() && event_stack.back().type == 8 && (executed_in_code & 63U) == 0)
@@ -3714,7 +4080,7 @@ struct GameSession::Impl {
                         current_stack_type = DataType::int32;
                 }
                 std::size_t next = pc + ins.size;
-                auto variable = [&](bool writing, Value value = std::monostate{}) -> Value {
+                auto variable = [&](bool writing, const Value &value = std::monostate{}) -> Value {
                     const auto id = static_cast<std::size_t>(ins.symbol_id);
                     const auto kind = (ins.reference_value() >> 24) & 0xf8;
                     const int encoded_scope =
@@ -3726,7 +4092,7 @@ struct GameSession::Impl {
                           (linked.variables[id].name == "speed" || linked.variables[id].name == "direction" ||
                            linked.variables[id].name == "hspeed" || linked.variables[id].name == "vspeed")));
                     if (ins.symbol_id != Instruction::no_symbol && !side_effect_variable && kind == 0xa0) {
-                        auto &cached = scratch.variable_cache[id % scratch.variable_cache.size()];
+                        auto &cached = scratch.variable_cache[id & 255U];
                         if (cached.generation == variable_cache_generation && cached.symbol == id &&
                             cached.value) {
                             if (encoded_scope == -7 && cached.store == &locals) {
@@ -3775,7 +4141,7 @@ struct GameSession::Impl {
                         if (array_index < 0 || array_index >= 32000 * 32000)
                             throw Error(ErrorKind::vm, "array index out of range");
                         scope = scope_number(pop());
-                        indexed_name = symbol.name + "[" + std::to_string(array_index) + "]";
+                        indexed_name = std::string(symbol.name) + "[" + std::to_string(array_index) + "]";
                         name = indexed_name;
                     } else if (kind == 0x80)
                         scope = scope_number(pop());
@@ -3908,7 +4274,7 @@ struct GameSession::Impl {
                             }
                             if (!array || !*array)
                                 throw Error(ErrorKind::vm,
-                                            "indexed variable is not an array: " + symbol.name);
+                                            "indexed variable is not an array: " + std::string(symbol.name));
                             const int row = array_index / 32000, col = array_index % 32000;
                             if (kind == 0x90) {
                                 if (array->use_count() > 1)
@@ -4521,8 +4887,16 @@ struct GameSession::Impl {
                             environment.saved_other.reset();
                             environment.saved_struct = {};
                             next = ins.branch_target_value();
-                            const auto found = instruction_at(next);
-                            if (found) {
+#if REGML_DSI
+                            if (streamed) {
+                                if (next < program.byte_length) {
+                                    const auto &end = fetch_streamed(next);
+                                    if (end.opcode() == Opcode::pop_env)
+                                        next += end.size;
+                                }
+                            } else
+#endif
+                            if (const auto found = instruction_at(next)) {
                                 const auto &end = program.instructions.at(*found);
                                 if (end.opcode() == Opcode::pop_env)
                                     next += end.size;
@@ -4548,8 +4922,16 @@ struct GameSession::Impl {
                         environment.saved_other.reset();
                         environment.saved_struct = {};
                         next = ins.branch_target_value();
-                        const auto found = instruction_at(next);
-                        if (found) {
+#if REGML_DSI
+                        if (streamed) {
+                            if (next < program.byte_length) {
+                                const auto &end = fetch_streamed(next);
+                                if (end.opcode() == Opcode::pop_env)
+                                    next += end.size;
+                            }
+                        } else
+#endif
+                        if (const auto found = instruction_at(next)) {
                             const auto &end = program.instructions.at(*found);
                             if (end.opcode() == Opcode::pop_env)
                                 next += end.size;
@@ -4665,14 +5047,16 @@ struct GameSession::Impl {
                     throw Error(ErrorKind::unsupported,
                                 "native opcode pending: " + std::string(opcode_name(opcode)));
                 }
-                if (next != pc + ins.size && next != program.byte_length) {
-                    const auto target = instruction_at(next);
-                    if (!target)
-                        throw Error(ErrorKind::vm, "program counter is not an instruction boundary",
-                                    program.origin + next);
-                    instruction_index = *target;
-                } else {
-                    ++instruction_index;
+                if (!streamed) {
+                    if (next != pc + ins.size && next != program.byte_length) {
+                        const auto target = instruction_at(next);
+                        if (!target)
+                            throw Error(ErrorKind::vm, "program counter is not an instruction boundary",
+                                        program.origin + next);
+                        instruction_index = *target;
+                    } else {
+                        ++instruction_index;
+                    }
                 }
                 pc = next;
             }
@@ -4736,8 +5120,6 @@ struct GameSession::Impl {
         std::error_code error;
         if (std::filesystem::is_directory(save_dir, error))
             return true;
-        if (error)
-            return false;
         error.clear();
         std::filesystem::create_directories(save_dir, error);
         if (error)
@@ -5988,7 +6370,9 @@ struct GameSession::Impl {
             }
             if (name == "os_get_info") {
                 auto info = make_struct();
-#if defined(_WIN32)
+#if REGML_DSI
+                info->variables["platform"] = std::string("Nintendo DSi");
+#elif defined(_WIN32)
                 info->variables["platform"] = std::string("Windows");
 #elif defined(__APPLE__)
                 info->variables["platform"] = std::string("macOS");
@@ -6743,8 +7127,10 @@ struct GameSession::Impl {
                 return str.substr(static_cast<std::size_t>(start),
                                   static_cast<std::size_t>(std::max(0.0, n(2))));
             }
-            if (name == "string_length" || name == "string_byte_length" || name == "strlen")
-                return static_cast<double>(text(0).size());
+            if (name == "string_length" || name == "string_byte_length" || name == "strlen") {
+                std::string tmp;
+                return static_cast<double>(text_view(0, tmp).size());
+            }
             if (name == "string_replace_all" || name == "string_replace") {
                 auto str = text(0);
                 const auto from = text(1), to = text(2);
@@ -6780,10 +7166,11 @@ struct GameSession::Impl {
                 return str;
             }
             if (name == "string_char_at") {
-                auto str = text(0);
+                std::string tmp;
+                const auto str = text_view(0, tmp);
                 const int at = std::max(0, static_cast<int>(n(1)) - 1);
                 return at >= 0 && static_cast<std::size_t>(at) < str.size()
-                           ? str.substr(static_cast<std::size_t>(at), 1)
+                           ? std::string(1, str[static_cast<std::size_t>(at)])
                            : std::string{};
             }
             if (name == "string_repeat") {
@@ -6890,7 +7277,7 @@ struct GameSession::Impl {
                 const bool string_key = value_is_string(args[1]);
                 std::string key_storage;
                 const auto key_value = text_view(1, key_storage);
-                const bool inserted = map.set({string_key, key_value}, args[2], name == "ds_map_add");
+                const bool inserted = map.set({string_key, key_value}, args[2], name == "ds_map_add", &args[1]);
                 if (name == "ds_map_add")
                     return inserted;
                 return true;
@@ -6906,17 +7293,17 @@ struct GameSession::Impl {
                 auto &map = maps.at(number(args[0]));
                 std::string key_storage;
                 const auto key = text_view(1, key_storage);
-                map.set({true, key}, nested, name == "ds_map_add_list");
+                map.set({true, key}, nested, name == "ds_map_add_list", &args[1]);
                 return std::monostate{};
             }
             if (name == "ds_map_exists" || name == "ds_map_find_value") {
                 const auto &map = maps.at(static_cast<int>(n(0)));
                 std::string key_storage;
                 const DynamicMapKeyView key{value_is_string(args[1]), text_view(1, key_storage)};
+                const auto *it = map.find_entry(key);
                 if (name == "ds_map_exists")
-                    return heterogeneous_find(map, key) != map.end();
-                const auto it = heterogeneous_find(map, key);
-                return it == map.end() ? Value{std::monostate{}} : it->second.to_value();
+                    return it != nullptr;
+                return it == nullptr ? Value{std::monostate{}} : it->second.to_value();
             }
             if (name == "ds_map_destroy") {
                 maps.erase(static_cast<int>(n(0)));
@@ -6928,8 +7315,8 @@ struct GameSession::Impl {
             }
             if (name == "ds_map_delete") {
                 auto &map = maps.at(static_cast<int>(n(0)));
-                const auto key = (value_is_string(args[1]) ? "s:" : "n:") + text(1);
-                return map.erase(key) != 0;
+                std::string key_storage;
+                return map.erase({value_is_string(args[1]), text_view(1, key_storage)}) != 0;
             }
             if (name == "ds_map_size")
                 return static_cast<std::int32_t>(maps.at(static_cast<int>(n(0))).size());
@@ -6937,9 +7324,9 @@ struct GameSession::Impl {
                 const auto &map = maps.at(static_cast<int>(n(0)));
                 std::vector<std::string> keys;
                 keys.reserve(map.size());
-                for (const auto &[key, value] : map) {
-                    (void)value;
-                    keys.emplace_back(key);
+                for (const auto &entry : map.entries) {
+                    if (entry.alive)
+                        keys.emplace_back(entry.prefixed_key());
                 }
                 std::sort(keys.begin(), keys.end());
                 ArrayPtr result(new ArrayValue);
@@ -6963,9 +7350,9 @@ struct GameSession::Impl {
                 const auto &map = maps.at(static_cast<int>(n(0)));
                 std::vector<std::string> keys;
                 keys.reserve(map.size());
-                for (const auto &[key, value] : map) {
-                    (void)value;
-                    keys.emplace_back(key);
+                for (const auto &entry : map.entries) {
+                    if (entry.alive)
+                        keys.emplace_back(entry.prefixed_key());
                 }
                 std::sort(keys.begin(), keys.end());
                 auto key_value = [](const std::string &key) -> Value {
@@ -6988,8 +7375,10 @@ struct GameSession::Impl {
                 const auto &map = maps.at(static_cast<int>(n(0)));
                 JsonObject object;
                 object.reserve(map.size());
-                for (const auto &[key, value] : map) {
-                    const auto decoded = value.to_value();
+                for (const auto &entry : map.entries) {
+                    if (!entry.alive)
+                        continue;
+                    const auto decoded = entry.second.to_value();
                     JsonValue serialized;
                     if (value_is_string(decoded))
                         serialized = std::string(value_string_view(decoded));
@@ -7019,7 +7408,7 @@ struct GameSession::Impl {
                         serialized = std::move(values);
                     } else
                         serialized = JsonNumber{value_text(decoded)};
-                    object.emplace_back(key.size() >= 2 ? key.substr(2) : key, std::move(serialized));
+                    object.emplace_back(std::string(entry.key_view()), std::move(serialized));
                 }
                 return json_encode(object);
             }
@@ -7415,18 +7804,25 @@ struct GameSession::Impl {
                 const auto size = static_cast<std::size_t>(std::clamp(n(0), 0.0, 64.0 * 1024 * 1024));
                 const int id = next_buffer++;
                 const int type = args.size() > 1 ? number(args[1]) : 0;
-                buffers.emplace(id, GameBuffer{std::vector<std::uint8_t>(size), 0, type});
+                try {
+                    buffers.emplace(id, GameBuffer{std::vector<std::uint8_t>(size), 0, type});
+                } catch (const std::bad_alloc &) {
+                    return std::int32_t{-1};
+                }
                 return std::int32_t{id};
             }
             if (name == "buffer_load") {
-                const std::filesystem::path requested(text(0));
+                const auto requested_text = text(0);
+                const std::filesystem::path requested(requested_text);
                 std::vector<std::filesystem::path> candidates;
-                if (requested.is_absolute())
+                if (is_absolute_or_device_path(requested, requested_text))
                     candidates.push_back(requested);
                 else {
                     if (!requested.has_parent_path())
                         candidates.push_back(save_dir / requested);
                     candidates.push_back(game_dir / requested);
+                    if (requested.has_parent_path())
+                        candidates.push_back(requested);
                 }
                 std::ifstream input;
                 for (const auto &candidate : candidates) {
@@ -7611,13 +8007,15 @@ struct GameSession::Impl {
                     return value;
                 };
                 if (type == 11 || type == 12) {
-                    std::string value;
-                    while (buffer.position < buffer.bytes.size()) {
-                        const auto ch = buffer.bytes[buffer.position++];
-                        if (ch == 0 && type == 11)
-                            break;
-                        value.push_back(static_cast<char>(ch));
-                    }
+                    if (buffer.position >= buffer.bytes.size())
+                        return std::string{};
+                    const auto start = buffer.position;
+                    const auto begin = buffer.bytes.begin() + static_cast<std::ptrdiff_t>(start);
+                    const auto stop =
+                        type == 11 ? std::find(begin, buffer.bytes.end(), std::uint8_t{0}) : buffer.bytes.end();
+                    const auto length = static_cast<std::size_t>(stop - begin);
+                    std::string value(reinterpret_cast<const char *>(buffer.bytes.data() + start), length);
+                    buffer.position = start + length + (type == 11 && stop != buffer.bytes.end() ? 1 : 0);
                     return value;
                 }
                 if (type == 8)
@@ -7641,7 +8039,7 @@ struct GameSession::Impl {
             }
             auto save_path = [&](std::string str) {
                 const std::filesystem::path p(str);
-                if (p.is_absolute() || p.has_parent_path())
+                if (is_absolute_or_device_path(p, str) || p.has_parent_path())
                     throw Error(ErrorKind::unsupported, "save path must be a filename");
                 return save_dir / p;
             };
@@ -7734,8 +8132,10 @@ struct GameSession::Impl {
                     return std::int32_t{-1};
                 auto capture = std::move(found->second);
                 gif_captures.erase(found);
-                const std::filesystem::path requested(text(1));
-                const auto path = requested.is_absolute() ? requested : save_dir / requested;
+                const auto requested_text = text(1);
+                const std::filesystem::path requested(requested_text);
+                const auto path =
+                    is_absolute_or_device_path(requested, requested_text) ? requested : save_dir / requested;
                 std::error_code error;
                 if (!path.parent_path().empty())
                     std::filesystem::create_directories(path.parent_path(), error);
@@ -7750,8 +8150,10 @@ struct GameSession::Impl {
             if (name == "screen_save" || name == "screen_save_part") {
                 if (args.empty() || (name == "screen_save_part" && args.size() < 5))
                     throw Error(ErrorKind::vm, std::string(name) + " requires a filename and crop bounds");
-                const std::filesystem::path requested(text(0));
-                const auto path = requested.is_absolute() ? requested : save_dir / requested;
+                const auto requested_text = text(0);
+                const std::filesystem::path requested(requested_text);
+                const auto path =
+                    is_absolute_or_device_path(requested, requested_text) ? requested : save_dir / requested;
                 std::error_code error;
                 if (!path.parent_path().empty())
                     std::filesystem::create_directories(path.parent_path(), error);
@@ -7794,10 +8196,12 @@ struct GameSession::Impl {
             if (name == "sprite_add") {
                 if (args.size() < 6 || number(args[1]) != 0)
                     return std::int32_t{-1};
-                const std::filesystem::path requested(text(0));
+                const auto requested_text = text(0);
+                const std::filesystem::path requested(requested_text);
+                const bool absolute = is_absolute_or_device_path(requested, requested_text);
                 std::array<std::filesystem::path, 3> candidates{
-                    requested.is_absolute() ? requested : game_dir / requested,
-                    requested.is_absolute() ? requested : save_dir / requested, requested};
+                    absolute ? requested : game_dir / requested,
+                    absolute ? requested : save_dir / requested, requested};
                 for (const auto &candidate : candidates) {
                     std::error_code error;
                     if (!std::filesystem::is_regular_file(candidate, error))
@@ -7816,8 +8220,9 @@ struct GameSession::Impl {
             };
             if (name == "file_exists") {
                 std::error_code error;
-                const std::filesystem::path requested(text(0));
-                if (requested.is_absolute())
+                const auto requested_text = text(0);
+                const std::filesystem::path requested(requested_text);
+                if (is_absolute_or_device_path(requested, requested_text))
                     return std::filesystem::is_regular_file(requested, error);
                 if (requested.has_parent_path()) {
                     if (std::filesystem::is_regular_file(requested, error))
@@ -7825,10 +8230,10 @@ struct GameSession::Impl {
                     error.clear();
                     return std::filesystem::is_regular_file(game_dir / requested, error);
                 }
-                if (std::filesystem::is_regular_file(save_path(text(0)), error))
+                if (std::filesystem::is_regular_file(save_path(requested_text), error))
                     return true;
                 error.clear();
-                return std::filesystem::is_regular_file(game_dir / text(0), error);
+                return std::filesystem::is_regular_file(game_dir / requested, error);
             }
             if (name == "file_delete") {
                 std::error_code error;
@@ -7836,12 +8241,13 @@ struct GameSession::Impl {
                 return std::monostate{};
             }
             if (name == "file_copy") {
-                const std::filesystem::path requested(text(0));
+                const auto requested_text = text(0);
+                const std::filesystem::path requested(requested_text);
                 std::filesystem::path source = requested;
                 std::error_code error;
-                if (!source.is_absolute()) {
+                if (!is_absolute_or_device_path(source, requested_text)) {
                     if (!source.has_parent_path()) {
-                        const auto saved_source = save_path(text(0));
+                        const auto saved_source = save_path(requested_text);
                         if (std::filesystem::is_regular_file(saved_source, error))
                             source = saved_source;
                         else
@@ -7949,13 +8355,31 @@ struct GameSession::Impl {
             }
             if (name == "file_text_open_write" || name == "file_text_open_read" ||
                 name == "file_text_open_append") {
-                const auto path = save_path(text(0));
-                if (name != "file_text_open_read" && !prepare_save_directory())
+                const auto requested_text = text(0);
+                const std::filesystem::path requested(requested_text);
+                const bool is_read = name == "file_text_open_read";
+                if (!is_read && !prepare_save_directory())
                     return std::int32_t{-1};
-                const auto mode = name == "file_text_open_read"     ? std::ios::in
+                const auto mode = is_read                           ? std::ios::in
                                   : name == "file_text_open_append" ? std::ios::out | std::ios::app
                                                                     : std::ios::out | std::ios::trunc;
-                auto file = std::make_unique<std::fstream>(path, mode);
+                std::unique_ptr<std::fstream> file;
+                if (!is_read) {
+                    file = std::make_unique<std::fstream>(save_path(requested_text), mode);
+                } else if (is_absolute_or_device_path(requested, requested_text)) {
+                    file = std::make_unique<std::fstream>(requested, mode);
+                } else if (requested.has_parent_path()) {
+                    file = std::make_unique<std::fstream>(requested, mode);
+                    if (!*file)
+                        file = std::make_unique<std::fstream>(game_dir / requested, mode);
+                } else {
+                    file = std::make_unique<std::fstream>(save_path(requested_text), mode);
+                    if (!*file) {
+                        file = std::make_unique<std::fstream>(requested, mode);
+                        if (!*file)
+                            file = std::make_unique<std::fstream>(game_dir / requested, mode);
+                    }
+                }
                 if (!*file)
                     return std::int32_t{-1};
                 const auto id = next_file++;
@@ -10036,10 +10460,11 @@ struct GameSession::Impl {
                     surfaces.erase(video_surface);
                 }
                 video_surface = -1;
-                const auto requested = std::filesystem::path(text(0));
+                const auto requested_text = text(0);
+                const auto requested = std::filesystem::path(requested_text);
                 std::filesystem::path path = requested;
                 std::error_code error;
-                if (path.is_relative()) {
+                if (path.is_relative() && !has_device_prefix(requested_text)) {
                     const auto game_path = game_dir / path;
                     path = std::filesystem::is_regular_file(game_path, error) && !error
                                ? game_path
@@ -10159,11 +10584,21 @@ struct GameSession::Impl {
             if (name == "surface_create") {
                 const int width = static_cast<int>(std::clamp(n(0), 1.0, 8192.0));
                 const int height = static_cast<int>(std::clamp(n(1), 1.0, 8192.0));
+#if REGML_DSI
+                if (static_cast<std::uint64_t>(width) * height > 320ULL * 240)
+                    return std::int32_t{-1};
+#else
                 if (static_cast<std::uint64_t>(width) * height > 64ULL * 1024 * 1024)
                     return std::int32_t{-1};
+#endif
                 const int id = next_surface++;
-                surfaces.emplace(std::piecewise_construct, std::forward_as_tuple(id),
-                                 std::forward_as_tuple(width, height));
+                try {
+                    surfaces.emplace(std::piecewise_construct, std::forward_as_tuple(id),
+                                     std::forward_as_tuple(width, height));
+                } catch (const std::bad_alloc &) {
+                    surfaces.erase(id);
+                    return std::int32_t{-1};
+                }
                 surfaces.at(id).clear_transparent();
                 configure_blend(surfaces.at(id));
                 surfaces.at(id).color_write_enable(color_write_enable[0], color_write_enable[1],
@@ -10182,12 +10617,28 @@ struct GameSession::Impl {
                     return std::monostate{};
                 if (id == 0) {
                     const bool was_gpu = this->canvas.gpu_target();
+#if REGML_DSI
+                    if (!was_gpu || width != this->canvas.logical_width() ||
+                        height != this->canvas.logical_height()) {
+                        try {
+                            this->canvas = Canvas(width, height, true);
+                            if (was_gpu)
+                                this->canvas.gpu_target(true);
+                        } catch (const std::bad_alloc &) {
+                            return std::monostate{};
+                        }
+                    }
+#else
                     this->canvas = Canvas(width, height, true);
                     if (was_gpu)
                         this->canvas.gpu_target(true);
+#endif
 #if REGML_WII
                     if (was_gpu && surface_target == 0)
                         wii_gpu_set_viewport(this->canvas.width(), this->canvas.height());
+#elif REGML_DSI
+                    if (was_gpu && surface_target == 0)
+                        dsi_gpu_set_viewport(this->canvas.width(), this->canvas.height());
 #endif
                     configure_blend(this->canvas);
                     this->canvas.color_write_enable(color_write_enable[0], color_write_enable[1],
@@ -10196,7 +10647,15 @@ struct GameSession::Impl {
                     this->canvas.alpha_test_enable(alpha_test_enabled);
                     this->canvas.alpha_test_ref(alpha_test_reference);
                 } else if (surfaces.contains(id)) {
-                    surfaces.at(id) = Canvas(width, height);
+#if REGML_DSI
+                    if (static_cast<std::uint64_t>(width) * height > 320ULL * 240)
+                        return std::monostate{};
+#endif
+                    try {
+                        surfaces.at(id) = Canvas(width, height);
+                    } catch (const std::bad_alloc &) {
+                        return std::monostate{};
+                    }
                     surfaces.at(id).clear_transparent();
                     configure_blend(surfaces.at(id));
                     surfaces.at(id).color_write_enable(color_write_enable[0], color_write_enable[1],
@@ -12049,6 +12508,7 @@ struct GameSession::Impl {
                 p.layer = number(self->vars.at("layer"));
                 const auto copy = make(p);
                 copy->vars = self->vars;
+                copy->cached_vars = {};
                 copy->manual_depth = self->manual_depth;
                 copy->vars["id"] = std::int32_t{copy->id};
                 copy->vars["object_index"] = std::int32_t{copy->object};
@@ -12302,6 +12762,8 @@ struct GameSession::Impl {
                     return std::string();
 #if REGML_WIIU
                 return std::string("Wii U GamePad");
+#elif REGML_DSI
+                return std::string("Nintendo DSi");
 #else
                 return std::string("Xbox 360 Controller (XInput STANDARD GAMEPAD)");
 #endif
@@ -12719,7 +13181,7 @@ struct GameSession::Impl {
                 return std::monostate{};
             }
             if (name == "shaders_are_supported")
-#if REGML_WII
+#if REGML_WII || REGML_DSI
                 return !this->canvas.gpu_target() && shoujo_shader >= 0;
 #else
                 return this->canvas.gpu_target() || shoujo_shader >= 0;
@@ -12744,7 +13206,7 @@ struct GameSession::Impl {
             }
             if (name.starts_with("shader_set_uniform_")) {
                 set_shader_uniform_values(args);
-#if REGML_WII
+#if REGML_WII || REGML_DSI
                 // Wii GX uses fixed-function TEV and does not execute GLSL uniforms.
 #elif REGML_GLMODERN
                 if (this->canvas.gpu_target() && active_shader >= 0 && !args.empty()) {
@@ -12785,7 +13247,7 @@ struct GameSession::Impl {
                         (sprite_textures.contains(texture) || (texture_surfaces.contains(texture) &&
                                                                surface_exists(texture_surfaces.at(texture))))) {
                         shader_texture_stages[sampler] = texture;
-#if REGML_WII
+#if REGML_WII || REGML_DSI
                         // Wii GX uses fixed-function TEV and does not bind GLSL sampler stages.
 #elif REGML_GLMODERN
                         if (this->canvas.gpu_target() && active_shader >= 0 &&
@@ -12852,6 +13314,7 @@ struct GameSession::Impl {
                 return std::monostate{};
             if (name == "application_surface_draw_enable") {
                 application_surface_draw_enabled = args.empty() || n(0) != 0;
+#if !REGML_DSI
                 if (!application_surface_draw_enabled && app_surface_id == 0) {
                     app_surface_id = next_surface++;
                     auto [it, inserted] = surfaces.emplace(app_surface_id,
@@ -12880,6 +13343,7 @@ struct GameSession::Impl {
                     }
 #endif
                 }
+#endif
                 return std::monostate{};
             }
             if (name == "show_debug_message") {
@@ -12893,7 +13357,25 @@ struct GameSession::Impl {
         throw Error(ErrorKind::unsupported, "engine built-in pending: " + std::string(name));
     }
     void tick(const KeyboardState &input, const KeyboardState &edges) {
+#if REGML_DSI
+        struct ProfileClock {
+            using rep = std::int64_t;
+            using period = std::ratio<1024, BUS_CLOCK>;
+            using duration = std::chrono::duration<rep, period>;
+            using time_point = std::chrono::time_point<ProfileClock>;
+            static time_point now() noexcept {
+                static std::uint16_t last = 0;
+                static std::uint64_t high = 0;
+                const std::uint16_t cur = TIMER0_DATA;
+                if (cur < last)
+                    high += 65536ULL;
+                last = cur;
+                return time_point(duration(static_cast<rep>(high + cur)));
+            }
+        };
+#else
         using ProfileClock = std::chrono::steady_clock;
+#endif
         const auto profile_start = profile_tick_timing ? ProfileClock::now() : ProfileClock::time_point{};
         auto draw_start = ProfileClock::time_point{};
         last_logic_ms = last_draw_ms = 0;
@@ -12913,9 +13395,6 @@ struct GameSession::Impl {
         const char *allocation_stage = "audio service";
         try {
             audio.service();
-            static constexpr std::array<std::string_view, 12> alarm_names = {
-                "alarm[0]", "alarm[1]", "alarm[2]", "alarm[3]", "alarm[4]",  "alarm[5]",
-                "alarm[6]", "alarm[7]", "alarm[8]", "alarm[9]", "alarm[10]", "alarm[11]"};
             physical_held = input;
             held = input;
             pressed = edges;
@@ -12968,16 +13447,18 @@ struct GameSession::Impl {
             for (auto &i : snapshot) {
                 if (!i->alive || i->deactivated)
                     continue;
+                auto &cv = i->ensure_cached_vars();
                 event(i, 3, 1);
                 if (i->alive) {
-                    i->vars["xprevious"] = i->vars["x"];
-                    i->vars["yprevious"] = i->vars["y"];
+                    *cv.xprevious = *cv.x;
+                    *cv.yprevious = *cv.y;
                 }
             }
             for (auto &i : snapshot)
-                if (i->alive && !i->deactivated)
+                if (i->alive && !i->deactivated) {
+                    auto &cv = i->ensure_cached_vars();
                     for (int a = 0; a < 12; ++a) {
-                        auto &v = i->vars.at(alarm_names[static_cast<std::size_t>(a)]);
+                        auto &v = *cv.alarm[static_cast<std::size_t>(a)];
                         const auto timer = number(v);
                         if (timer > 0) {
                             v = std::int32_t{timer - 1};
@@ -12985,6 +13466,7 @@ struct GameSession::Impl {
                                 event(i, 2, a);
                         }
                     }
+                }
             for (auto &i : snapshot) {
                 if (!i->alive || i->deactivated)
                     continue;
@@ -12992,19 +13474,22 @@ struct GameSession::Impl {
             }
             for (auto &i : snapshot)
                 if (i->alive && !i->deactivated) {
-                    const double spatial_x_before = value_number(i->vars.at("x"));
-                    const double spatial_y_before = value_number(i->vars.at("y"));
-                    double h = value_number(i->vars.at("hspeed")), v = value_number(i->vars.at("vspeed"));
-                    const double friction = value_number(i->vars.at("friction"));
+                    auto &cv = i->ensure_cached_vars();
+                    auto &x_var = *cv.x;
+                    auto &y_var = *cv.y;
+                    const double spatial_x_before = value_number(x_var);
+                    const double spatial_y_before = value_number(y_var);
+                    double h = value_number(*cv.hspeed), v = value_number(*cv.vspeed);
+                    const double friction = value_number(*cv.friction);
                     if (friction != 0 && (h != 0 || v != 0)) {
                         const double speed = std::hypot(h, v);
                         const double next = std::max(0.0, speed - friction);
                         h *= next / speed;
                         v *= next / speed;
                     }
-                    const double gravity = value_number(i->vars.at("gravity"));
+                    const double gravity = value_number(*cv.gravity);
                     if (gravity != 0) {
-                        const double direction = value_number(i->vars.at("gravity_direction"));
+                        const double direction = value_number(*cv.gravity_direction);
                         if (direction == 0 || direction == 360)
                             h += gravity;
                         else if (direction == 90)
@@ -13019,13 +13504,13 @@ struct GameSession::Impl {
                             v -= gravity * std::sin(angle);
                         }
                     }
-                    i->vars["hspeed"] = h;
-                    i->vars["vspeed"] = v;
-                    i->vars["speed"] = h == 0 && v == 0 ? 0 : std::hypot(h, v);
+                    *cv.hspeed = h;
+                    *cv.vspeed = v;
+                    *cv.speed = h == 0 && v == 0 ? 0 : std::hypot(h, v);
                     if (h != 0 || v != 0)
-                        i->vars["direction"] =
+                        *cv.direction =
                             std::fmod(std::atan2(-v, h) * 180 / 3.141592653589793 + 360, 360);
-                    const int path_id = number(i->vars.at("path_index"));
+                    const int path_id = number(*cv.path_index);
                     if (path_id >= 0) {
                         const auto &path = paths.at(static_cast<std::size_t>(path_id));
                         if (path.length > 0) {
@@ -13073,29 +13558,32 @@ struct GameSession::Impl {
                                     i->vars["path_speed"] = -value_number(i->vars.at("path_speed"));
                                 } else {
                                     distance = std::clamp(distance, 0.0, path.length);
-                                    i->vars["path_index"] = std::int32_t{-1};
+                                    *cv.path_index = std::int32_t{-1};
                                 }
                             }
                             const auto point = sample(distance);
                             const double dx = (point.x - before.x) * scale + continuation_x,
                                          dy = (point.y - before.y) * scale + continuation_y;
                             if (dx != 0 || dy != 0)
-                                i->vars["direction"] =
+                                *cv.direction =
                                     std::fmod(std::atan2(-dy, dx) * 180 / 3.141592653589793 + 360, 360);
                             i->vars["path_positionprevious"] = position;
                             i->vars["path_position"] = distance / path.length;
-                            i->vars["x"] = value_number(i->vars.at("path_xstart")) + point.x * scale;
-                            i->vars["y"] = value_number(i->vars.at("path_ystart")) + point.y * scale;
+                            x_var = value_number(i->vars.at("path_xstart")) + point.x * scale;
+                            y_var = value_number(i->vars.at("path_ystart")) + point.y * scale;
                             h = 0;
                             v = 0;
                             if (ended)
                                 event(i, 7, 8);
                         }
                     }
-                    i->vars["x"] = value_number(i->vars["x"]) + h;
-                    i->vars["y"] = value_number(i->vars["y"]) + v;
-                    if (value_number(i->vars.at("x")) != spatial_x_before ||
-                        value_number(i->vars.at("y")) != spatial_y_before)
+                    const double next_x = value_number(x_var) + h;
+                    const double next_y = value_number(y_var) + v;
+                    if (h != 0)
+                        x_var = next_x;
+                    if (v != 0)
+                        y_var = next_y;
+                    if (next_x != spatial_x_before || next_y != spatial_y_before)
                         update_spatial_instance(*i);
                     if (objects[static_cast<std::size_t>(i->object)].has_keyboard_events) {
                         for (std::size_t k = 0; k < 256; ++k) {
@@ -13112,8 +13600,8 @@ struct GameSession::Impl {
             allocation_stage = "outside-room checks";
             for (const auto &i : snapshot)
                 if (i->alive) {
-                    const auto b =
-                        bounds(*i, value_number(i->vars.at("x")), value_number(i->vars.at("y")), true);
+                    const auto &cv = i->ensure_cached_vars();
+                    const auto b = bounds(*i, value_number(*cv.x), value_number(*cv.y), true);
                     const bool outside =
                         b.valid
                             ? (b.right <= 0 || b.left >= room_width || b.bottom <= 0 || b.top >= room_height)
@@ -13150,6 +13638,7 @@ struct GameSession::Impl {
                     std::fill(tick_collision_route_stamps.begin(), tick_collision_route_stamps.end(), 0);
                     ++tick_collision_route_generation;
                 }
+                const auto &i_cv = i->ensure_cached_vars();
                 const auto route_generation = tick_collision_route_generation;
                 const auto process_pair = [&](std::size_t target_index,
                                               bool use_route_cache) -> std::pair<bool, bool> {
@@ -13169,14 +13658,16 @@ struct GameSession::Impl {
                     } else {
                         route = collision_event(i->object, j->object);
                     }
-                    if (route.source < 0 ||
-                        !collides(*i, value_number(i->vars.at("x")), value_number(i->vars.at("y")), *j))
+                    if (route.source < 0)
+                        return {false, false};
+                    auto &j_cv = j->ensure_cached_vars();
+                    if (!collides(*i, value_number(*i_cv.x), value_number(*i_cv.y), *j))
                         return {false, false};
 
-                    const double other_x = value_number(j->vars.at("x"));
-                    const double other_y = value_number(j->vars.at("y"));
-                    const double other_step_x = other_x - value_number(j->vars.at("xprevious"));
-                    const double other_step_y = other_y - value_number(j->vars.at("yprevious"));
+                    const double other_x = value_number(*j_cv.x);
+                    const double other_y = value_number(*j_cv.y);
+                    const double other_step_x = other_x - value_number(*j_cv.xprevious);
+                    const double other_step_y = other_y - value_number(*j_cv.yprevious);
                     const auto geometry_before = collision_geometry_generation;
                     {
                         struct CollisionPassGuard {
@@ -13197,15 +13688,15 @@ struct GameSession::Impl {
                         // Collision code can move `other` by the same amount it already moved
                         // this step. The collision runs after Step, so don't count that
                         // movement twice.
-                        const double pushed_x = value_number(j->vars.at("x")) - other_x;
-                        const double pushed_y = value_number(j->vars.at("y")) - other_y;
+                        const double pushed_x = value_number(*j_cv.x) - other_x;
+                        const double pushed_y = value_number(*j_cv.y) - other_y;
                         if (other_step_x != 0 && std::fabs(pushed_x - other_step_x) < 1e-9) {
-                            j->vars["x"] = value_number(j->vars.at("x")) - other_step_x;
+                            *j_cv.x = value_number(*j_cv.x) - other_step_x;
                             geometry_changed = true;
                             target_repositioned = true;
                         }
                         if (other_step_y != 0 && std::fabs(pushed_y - other_step_y) < 1e-9) {
-                            j->vars["y"] = value_number(j->vars.at("y")) - other_step_y;
+                            *j_cv.y = value_number(*j_cv.y) - other_step_y;
                             geometry_changed = true;
                             target_repositioned = true;
                         }
@@ -13246,51 +13737,57 @@ struct GameSession::Impl {
                 event(i, 3, 2);
             }
             allocation_stage = "particle updates";
-            std::vector<std::array<int, 3>> active_particle_streams;
-            active_particle_streams.reserve(particle_emitters.size());
-            for (const auto &[id, emitter] : particle_emitters)
-                if (emitter.stream_type >= 0 && emitter.stream_count != 0)
-                    active_particle_streams.push_back({emitter.system, id, emitter.stream_type});
-            for (const auto &stream : active_particle_streams) {
-                const auto emitter = particle_emitters.find(stream[1]);
-                if (emitter != particle_emitters.end())
-                    emit_particles(stream[0], stream[1], stream[2], emitter->second.stream_count);
+            if (!particle_emitters.empty()) {
+                active_particle_streams.clear();
+                active_particle_streams.reserve(particle_emitters.size());
+                for (const auto &[id, emitter] : particle_emitters)
+                    if (emitter.stream_type >= 0 && emitter.stream_count != 0)
+                        active_particle_streams.push_back({emitter.system, id, emitter.stream_type});
+                for (const auto &stream : active_particle_streams) {
+                    const auto emitter = particle_emitters.find(stream[1]);
+                    if (emitter != particle_emitters.end())
+                        emit_particles(stream[0], stream[1], stream[2], emitter->second.stream_count);
+                }
             }
-            std::vector<int> automatic_particle_systems;
-            automatic_particle_systems.reserve(particle_systems.size());
-            for (const auto &[id, system] : particle_systems)
-                if (system.automatic_update)
-                    automatic_particle_systems.push_back(id);
-            for (const int id : automatic_particle_systems) {
-                const std::array<Value, 1> update_args{std::int32_t{id}};
-                call("part_system_update", update_args, {}, {});
+            if (!particle_systems.empty()) {
+                automatic_particle_systems.clear();
+                automatic_particle_systems.reserve(particle_systems.size());
+                for (const auto &[id, system] : particle_systems)
+                    if (system.automatic_update)
+                        automatic_particle_systems.push_back(id);
+                for (const int id : automatic_particle_systems) {
+                    const std::array<Value, 1> update_args{std::int32_t{id}};
+                    call("part_system_update", update_args, {}, {});
+                }
             }
             allocation_stage = "delayed callbacks";
-            const std::size_t completed_frame = frame + 1;
-            std::vector<int> due_callbacks;
-            for (const auto &timer : delayed_calls)
-                if (timer.due_frame <= completed_frame)
-                    due_callbacks.push_back(timer.id);
-            for (const int timer_id : due_callbacks) {
-                const auto found =
-                    std::find_if(delayed_calls.begin(), delayed_calls.end(),
-                                 [timer_id](const DelayedCall &timer) { return timer.id == timer_id; });
-                if (found == delayed_calls.end())
-                    continue;
-                const auto timer = *found;
-                if (found->loop)
-                    found->due_frame += found->period_frames;
-                else
-                    delayed_calls.erase(found);
-                if (const auto *function = std::get_if<FunctionReference>(&timer.callback))
-                    invoke_function(function->symbol_id, std::span<const Value>{}, timer.self, timer.other,
-                                    timer.struct_self);
-                else if (const auto *callable = std::get_if<CallablePtr>(&timer.callback);
-                         callable && *callable && (*callable)->invoke)
-                    (*callable)->invoke(std::span<const Value>{},
-                                        timer.self ? std::optional<int>{timer.self->id} : std::nullopt);
-                else
-                    throw Error(ErrorKind::vm, "call_later callback is no longer callable");
+            if (!delayed_calls.empty()) {
+                const std::size_t completed_frame = frame + 1;
+                due_callbacks.clear();
+                for (const auto &timer : delayed_calls)
+                    if (timer.due_frame <= completed_frame)
+                        due_callbacks.push_back(timer.id);
+                for (const int timer_id : due_callbacks) {
+                    const auto found =
+                        std::find_if(delayed_calls.begin(), delayed_calls.end(),
+                                     [timer_id](const DelayedCall &timer) { return timer.id == timer_id; });
+                    if (found == delayed_calls.end())
+                        continue;
+                    const auto timer = *found;
+                    if (found->loop)
+                        found->due_frame += found->period_frames;
+                    else
+                        delayed_calls.erase(found);
+                    if (const auto *function = std::get_if<FunctionReference>(&timer.callback))
+                        invoke_function(function->symbol_id, std::span<const Value>{}, timer.self, timer.other,
+                                        timer.struct_self);
+                    else if (const auto *callable = std::get_if<CallablePtr>(&timer.callback);
+                             callable && *callable && (*callable)->invoke)
+                        (*callable)->invoke(std::span<const Value>{},
+                                            timer.self ? std::optional<int>{timer.self->id} : std::nullopt);
+                    else
+                        throw Error(ErrorKind::vm, "call_later callback is no longer callable");
+                }
             }
             if (number(engine.at("view_enabled")) != 0 && number(engine.at("view_visible[0]")) != 0) {
                 const int target = number(engine.at("view_object[0]"));
@@ -13302,10 +13799,12 @@ struct GameSession::Impl {
                         tracked = find_first_alive_exact_object(target);
                     if (tracked) {
                         const auto &room = rooms.at(static_cast<std::size_t>(current_room));
-                        auto follow = [&](const char *view_key, const char *speed_key, const char *coordinate,
-                                          double extent, double border, double room_extent) {
+                        const auto &tracked_cv = tracked->ensure_cached_vars();
+                        auto follow = [&](const char *view_key, const char *speed_key,
+                                          const Value *pos_val, double extent, double border,
+                                          double room_extent) {
                             double origin = value_number(engine.at(view_key));
-                            const double pos = value_number(tracked->vars.at(coordinate));
+                            const double pos = value_number(*pos_val);
                             double desired = origin;
                             // Keep a non-empty dead zone. Borders larger than half the
                             // view make the left and right follow conditions overlap;
@@ -13325,9 +13824,9 @@ struct GameSession::Impl {
                             origin = std::clamp(origin, 0.0, maximum);
                             engine[view_key] = origin;
                         };
-                        follow("view_xview[0]", "view_hspeed[0]", "x", vw,
+                        follow("view_xview[0]", "view_hspeed[0]", tracked_cv.x, vw,
                                value_number(engine.at("view_hborder[0]")), room.width);
-                        follow("view_yview[0]", "view_vspeed[0]", "y", vh,
+                        follow("view_yview[0]", "view_vspeed[0]", tracked_cv.y, vh,
                                value_number(engine.at("view_vborder[0]")), room.height);
                     }
                 }
@@ -13344,6 +13843,11 @@ struct GameSession::Impl {
             if (canvas.gpu_target()) {
                 wii_gpu_set_frame_number(frame);
                 wii_gpu_set_viewport(canvas.width(), canvas.height());
+            }
+#elif REGML_DSI
+            if (canvas.gpu_target()) {
+                dsi_gpu_set_frame_number(frame);
+                dsi_gpu_set_viewport(canvas.width(), canvas.height());
             }
 #endif
             bind_gpu_target(canvas);
@@ -13383,9 +13887,12 @@ struct GameSession::Impl {
                 last_draw_phases_ms[0] =
                     std::chrono::duration<double, std::milli>(draw_phase_start - draw_start).count();
             auto &room = rooms.at(static_cast<std::size_t>(current_room));
+            for (const auto &i : snapshot)
+                i->frame_visible =
+                    i->alive && !i->deactivated && number(*i->ensure_cached_vars().visible) != 0;
             allocation_stage = "pre-draw events";
             for (const auto &i : snapshot)
-                if (i->alive && !i->deactivated && number(i->vars.at("visible")))
+                if (i->alive && !i->deactivated && i->frame_visible)
                     event(i, event_draw, event_draw_pre);
             if (app_surface_id != 0 && surfaces.contains(app_surface_id)) {
                 surface_target = app_surface_id;
@@ -13394,7 +13901,7 @@ struct GameSession::Impl {
             }
             allocation_stage = "draw begin events";
             for (const auto &i : snapshot)
-                if (i->alive && !i->deactivated && number(i->vars.at("visible")))
+                if (i->alive && !i->deactivated && i->frame_visible)
                     event(i, event_draw, event_draw_begin);
             for (auto &layer : room.layers) {
                 layer.x += layer.hspeed;
@@ -13621,13 +14128,14 @@ struct GameSession::Impl {
             std::size_t particle_visual = 0;
             allocation_stage = "draw-list allocation";
             auto instance_draw_depth = [&](const InstancePtr &instance) {
+                const auto &cv = instance->ensure_cached_vars();
                 if (!instance->manual_depth) {
-                    const int layer_id = number(instance->vars.at("layer"));
+                    const int layer_id = number(*cv.layer);
                     if (const auto layer = room.layer_indices.find(layer_id);
                         layer != room.layer_indices.end())
                         return static_cast<double>(room.layers[layer->second].depth);
                 }
-                return value_number(instance->vars.at("depth"));
+                return value_number(*cv.depth);
             };
             bool rebuild_draw_order = draw_entries.size() != snapshot.size();
             bool resort_draw_order = false;
@@ -13681,7 +14189,7 @@ struct GameSession::Impl {
                     std::chrono::duration<double, std::milli>(ProfileClock::now() - start).count();
                 ++last_draw_visual_kind_calls[category];
             };
-            std::vector<std::pair<LayerVisualEntry, double>> layer_visual_times;
+            layer_visual_times.clear();
             if (profile_tick_timing)
                 layer_visual_times.reserve(layer_visuals.size());
             auto profile_layer_visual = [&](const LayerVisualEntry &entry) {
@@ -13727,14 +14235,15 @@ struct GameSession::Impl {
                     last_draw_depth_visual_ms +=
                         std::chrono::duration<double, std::milli>(ProfileClock::now() - visual_start).count();
             };
-            std::unordered_map<int, double> draw_object_times;
+            draw_object_times.clear();
             if (profile_tick_timing)
                 draw_object_times.reserve(draw_entries.size());
             for (auto &entry : draw_entries) {
                 const auto &i = snapshot[entry.order];
-                if (i->alive && !i->deactivated && number(i->vars.at("visible"))) {
+                if (i->alive && !i->deactivated && i->frame_visible) {
+                    auto &cv = i->ensure_cached_vars();
                     const int previous_shader = active_shader;
-                    const auto layer_id = static_cast<int>(number(i->vars.at("layer")));
+                    const auto layer_id = static_cast<int>(number(*cv.layer));
                     const auto layer = room.layer_indices.find(layer_id);
                     const RoomLayer *draw_layer =
                         layer == room.layer_indices.end() ? nullptr : &room.layers[layer->second];
@@ -13748,26 +14257,29 @@ struct GameSession::Impl {
                     draw_world_before(entry.depth);
                     const auto object_draw_start =
                         profile_tick_timing ? ProfileClock::now() : ProfileClock::time_point{};
-                    if (objects[static_cast<std::size_t>(i->object)].draw_owner >= 0)
+                    int animated_sprite = -1;
+                    double old_index = 0;
+                    if (objects[static_cast<std::size_t>(i->object)].draw_owner >= 0) {
                         event(i, event_draw, event_draw_normal);
-                    else {
-                        const auto sprite = number(i->vars.at("sprite_index"));
-                        if (sprite >= 0)
-                            assets.draw_sprite(bg_canvas, sprite, value_number(i->vars.at("image_index")),
-                                               value_number(i->vars.at("x")) +
+                        animated_sprite = number(*cv.sprite_index);
+                        old_index = value_number(*cv.image_index);
+                    } else {
+                        animated_sprite = number(*cv.sprite_index);
+                        old_index = value_number(*cv.image_index);
+                        if (animated_sprite >= 0)
+                            assets.draw_sprite(bg_canvas, animated_sprite, old_index,
+                                               value_number(*cv.x) +
                                                    (draw_layer ? draw_layer->x - draw_layer->origin_x : 0),
-                                               value_number(i->vars.at("y")) +
+                                               value_number(*cv.y) +
                                                    (draw_layer ? draw_layer->y - draw_layer->origin_y : 0),
-                                               value_number(i->vars.at("image_xscale")),
-                                               value_number(i->vars.at("image_yscale")),
-                                               value_number(i->vars.at("image_angle")),
-                                               static_cast<unsigned>(uint32_number(i->vars.at("image_blend"))),
-                                               value_number(i->vars.at("image_alpha")));
+                                               value_number(*cv.image_xscale),
+                                               value_number(*cv.image_yscale),
+                                               value_number(*cv.image_angle),
+                                               static_cast<unsigned>(uint32_number(*cv.image_blend)),
+                                               value_number(*cv.image_alpha));
                     }
-                    const int animated_object = i->object,
-                              animated_sprite = number(i->vars.at("sprite_index"));
-                    const double old_index = value_number(i->vars.at("image_index")),
-                                 image_speed = value_number(i->vars.at("image_speed"));
+                    const int animated_object = i->object;
+                    const double image_speed = value_number(*cv.image_speed);
                     if (animated_sprite >= 0 && image_speed != 0) {
                         const auto frame_count = assets.sprite(animated_sprite).frames.size();
                         if (frame_count) {
@@ -13776,13 +14288,13 @@ struct GameSession::Impl {
                             const bool ended =
                                 (image_speed > 0 && old_index < count && next_index >= count) ||
                                 (image_speed < 0 && old_index >= 0 && next_index < 0);
-                            i->vars["image_index"] = next_index;
+                            *cv.image_index = next_index;
                             if (ended)
                                 event(i, 7, 7);
                             if (i->alive && i->object == animated_object &&
-                                number(i->vars.at("sprite_index")) == animated_sprite &&
-                                value_number(i->vars.at("image_index")) == next_index)
-                                i->vars["image_index"] =
+                                number(*cv.sprite_index) == animated_sprite &&
+                                value_number(*cv.image_index) == next_index)
+                                *cv.image_index =
                                     std::fmod(std::fmod(next_index, count) + count, count);
                         }
                     }
@@ -13888,7 +14400,7 @@ struct GameSession::Impl {
             }
             allocation_stage = "draw end events";
             for (const auto &i : snapshot)
-                if (i->alive && !i->deactivated && number(i->vars.at("visible")))
+                if (i->alive && !i->deactivated && i->frame_visible)
                     event(i, event_draw, event_draw_end);
             if (app_surface_id != 0) {
                 surface_target = 0;
@@ -13900,21 +14412,21 @@ struct GameSession::Impl {
             assets.view(0, 0, 1, 1, 0, 0);
             allocation_stage = "post-draw events";
             for (const auto &i : snapshot)
-                if (i->alive && !i->deactivated && number(i->vars.at("visible")))
+                if (i->alive && !i->deactivated && i->frame_visible)
                     event(i, event_draw, event_draw_post);
             allocation_stage = "GUI draw begin events";
             gui_draw_active = true;
             update_gui_transform();
             for (const auto &i : snapshot)
-                if (i->alive && !i->deactivated && number(i->vars.at("visible")))
+                if (i->alive && !i->deactivated && i->frame_visible)
                     event(i, event_draw, event_draw_gui_begin);
             allocation_stage = "GUI draw events";
             for (const auto &i : snapshot)
-                if (i->alive && !i->deactivated && number(i->vars.at("visible")))
+                if (i->alive && !i->deactivated && i->frame_visible)
                     event(i, event_draw, event_draw_gui);
             allocation_stage = "GUI draw end events";
             for (const auto &i : snapshot) {
-                if (i->alive && !i->deactivated && number(i->vars.at("visible")))
+                if (i->alive && !i->deactivated && i->frame_visible)
                     event(i, event_draw, event_draw_gui_end);
             }
             gui_draw_active = false;
@@ -13942,10 +14454,13 @@ struct GameSession::Impl {
         } catch (const GameChangeRequested &) {
             return;
         } catch (const std::bad_alloc &) {
-#if REGML_WII
+#if REGML_WII || REGML_DSI
             linked.release_programs();
+            assets.evict_cpu_caches();
             std::unordered_map<std::string, std::vector<std::uint8_t>>{}.swap(load_chunks);
+#if REGML_WII
             report_wii_memory(allocation_stage);
+#endif
 #endif
             throw Error(ErrorKind::io, "out of memory during " + std::string(allocation_stage));
         } catch (const std::exception &error) {
@@ -13989,6 +14504,11 @@ void GameSession::tick(const KeyboardState &h, const KeyboardState &p) {
             gx2::gx2_gpu_flush();
             gx2::gx2_gpu_presented();
         }
+#elif REGML_DSI
+        if (was_gpu) {
+            dsi_gpu_flush();
+            dsi_gpu_presented();
+        }
 #endif
         std::unique_ptr<Impl> old;
         {
@@ -13999,7 +14519,7 @@ void GameSession::tick(const KeyboardState &h, const KeyboardState &p) {
         auto next = std::make_unique<Impl>(path, seed, save_directory, gamepad);
         next->profile_tick_timing = profile;
         next->canvas.profile_text(profile);
-#if REGML_WII || REGML_GLMODERN || REGML_GX2
+#if REGML_WII || REGML_GLMODERN || REGML_GX2 || REGML_DSI
         if (was_gpu)
             next->canvas.gpu_target(true);
 #else

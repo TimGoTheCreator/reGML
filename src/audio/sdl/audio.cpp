@@ -1,10 +1,14 @@
 #include "audio.hpp"
 #include "bit_cast.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#if !REGML_DSI
 #include <vorbis/vorbisfile.h>
+#endif
 #if REGML_WIIU
 #include "platform/wiiu/audio_async.hpp"
 #endif
@@ -19,19 +23,27 @@ bool has_device_prefix(std::string_view path) {
 std::vector<std::size_t> audio_entries(const Package &package, const Chunk &chunk) {
     if (chunk.size < 4)
         throw Error(ErrorKind::malformed, "audio table range", chunk.data_offset);
-    const auto prefix = package.read_bytes(chunk.data_offset, 4);
+    std::array<std::uint8_t, 4> prefix{};
+    package.read_into(chunk.data_offset, prefix);
     const auto count = BinaryView(prefix, chunk.data_offset).u32(0);
     if (count > 1'000'000 || count > (chunk.size - 4) / 4)
         throw Error(ErrorKind::malformed, "audio table range", chunk.data_offset);
-    const auto table = package.read_bytes(chunk.data_offset, 4 + static_cast<std::size_t>(count) * 4);
-    const BinaryView view(table, chunk.data_offset);
     std::vector<std::size_t> out;
     out.reserve(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        const auto pointer = view.u32(4 + i * 4);
-        if (pointer < chunk.data_offset || pointer >= chunk.data_offset + chunk.size)
-            throw Error(ErrorKind::malformed, "audio pointer outside chunk", pointer);
-        out.push_back(pointer);
+    std::array<std::uint8_t, 4096> buffer{};
+    std::size_t index = 0;
+    while (index < count) {
+        const auto batch = std::min<std::size_t>(count - index, buffer.size() / 4);
+        const auto batch_offset = chunk.data_offset + 4 + index * 4;
+        package.read_into(batch_offset, {buffer.data(), batch * 4});
+        const BinaryView view({buffer.data(), batch * 4}, batch_offset);
+        for (std::size_t j = 0; j < batch; ++j) {
+            const auto pointer = view.u32(j * 4);
+            if (pointer < chunk.data_offset || pointer >= chunk.data_offset + chunk.size)
+                throw Error(ErrorKind::malformed, "audio pointer outside chunk", pointer);
+            out.push_back(pointer);
+        }
+        index += batch;
     }
     return out;
 }
@@ -49,13 +61,16 @@ std::optional<std::filesystem::path> find_audio_file(const std::filesystem::path
         for (const auto extension : {".ogg", ".wav", ".mp3"})
             names.emplace_back(relative_path.string() + extension);
     const auto search = [&](const std::filesystem::path &base) -> std::optional<std::filesystem::path> {
+        std::error_code error;
         for (const auto &name : names) {
             const auto direct = base / name;
-            if (std::filesystem::is_regular_file(direct))
+            if (std::filesystem::is_regular_file(direct, error) && !error)
                 return direct;
+            error.clear();
             const auto exported = base / "Exported_Sounds" / name;
-            if (std::filesystem::is_regular_file(exported))
+            if (std::filesystem::is_regular_file(exported, error) && !error)
                 return exported;
+            error.clear();
         }
         return {};
     };
@@ -91,6 +106,76 @@ std::filesystem::path resolve_audio_file(const std::filesystem::path &directory,
     return directory / requested;
 }
 
+#if REGML_DSI
+constexpr std::size_t dsi_default_streamed_frames = 48'000 * 60 * 60;
+
+template <class ReadAt>
+std::optional<std::size_t> probe_wave_frames(std::size_t total_size, ReadAt &&read_at) {
+    if (total_size < 12)
+        return std::nullopt;
+    std::array<std::uint8_t, 12> header{};
+    if (!read_at(0, header))
+        return std::nullopt;
+    if (std::memcmp(header.data(), "RIFF", 4) != 0 || std::memcmp(header.data() + 8, "WAVE", 4) != 0)
+        return std::nullopt;
+
+    int format = 0;
+    int channels = 0;
+    int bits = 0;
+    std::uint32_t sample_rate = 0;
+    std::uint32_t byte_rate = 0;
+    std::uint32_t data_size = 0;
+    bool has_data = false;
+
+    std::size_t at = 12;
+    for (std::size_t chunk_index = 0; chunk_index < 4096 && at + 8 <= total_size; ++chunk_index) {
+        std::array<std::uint8_t, 8> chunk_hdr{};
+        if (!read_at(at, chunk_hdr))
+            break;
+        const BinaryView hdr(chunk_hdr, at);
+        const auto chunk_size = hdr.u32(4);
+        const auto payload_at = at + 8;
+        if (chunk_size > total_size - payload_at)
+            break;
+        if (hdr.text(0, 4) == "fmt " && chunk_size >= 16) {
+            std::array<std::uint8_t, 16> fmt{};
+            if (!read_at(payload_at, fmt))
+                break;
+            const BinaryView fmt_view(fmt, payload_at);
+            format = fmt_view.u16(0);
+            channels = fmt_view.u16(2);
+            sample_rate = fmt_view.u32(4);
+            byte_rate = fmt_view.u32(8);
+            bits = fmt_view.u16(14);
+        } else if (hdr.text(0, 4) == "data") {
+            data_size = chunk_size;
+            has_data = true;
+        }
+        const std::uint64_t padded = static_cast<std::uint64_t>(chunk_size) + (chunk_size & 1U);
+        const std::uint64_t step = 8ULL + padded;
+        if (step > total_size - at)
+            break;
+        at += static_cast<std::size_t>(step);
+    }
+
+    if (!has_data)
+        return std::nullopt;
+    double frames = 0.0;
+    if (format == 1 && (channels == 1 || channels == 2) && (bits == 8 || bits == 16) && sample_rate >= 1 &&
+        sample_rate <= 192000) {
+        const std::size_t frame_bytes = static_cast<std::size_t>(channels) * static_cast<std::size_t>(bits / 8);
+        const std::size_t sample_frames = data_size / frame_bytes;
+        frames = static_cast<double>(sample_frames) * 48000.0 / static_cast<double>(sample_rate);
+    } else if (byte_rate > 0) {
+        frames = static_cast<double>(data_size) * 48000.0 / static_cast<double>(byte_rate);
+    } else {
+        return std::nullopt;
+    }
+    if (!std::isfinite(frames) || frames < 0.0)
+        return std::nullopt;
+    return static_cast<std::size_t>(std::min(frames, 50'000'000.0));
+}
+#else
 bool ogg_first_pages_valid(std::span<const std::uint8_t> bytes) {
     std::size_t offset = 0;
     for (int page_index = 0; page_index < 2; ++page_index) {
@@ -197,8 +282,18 @@ std::string inspect_ogg_headers(std::span<const std::uint8_t> bytes) {
     ogg_sync_clear(&sync);
     return result;
 }
+#endif
 } // namespace
 struct GameAudio::Stream {
+#if REGML_DSI
+    explicit Stream(const Clip &) {}
+    bool restart() { return true; }
+    bool read_frame(double, float (&out)[2]) noexcept {
+        out[0] = 0.0f;
+        out[1] = 0.0f;
+        return true;
+    }
+#else
     std::span<const std::uint8_t> bytes;
     std::size_t position = 0, begin = 0, count = 0;
     long rate = 0;
@@ -371,6 +466,7 @@ struct GameAudio::Stream {
         }
         return true;
     }
+#endif
 };
 GameAudio::GameAudio(const Package &package, std::filesystem::path directory)
     : package_(package), directory_(std::move(directory)) {
@@ -387,7 +483,8 @@ GameAudio::GameAudio(const Package &package, std::filesystem::path directory)
         for (auto p : records) {
             if (c->data_offset + c->size - p < 36)
                 throw Error(ErrorKind::malformed, "sound record range", p);
-            const auto record = package.read_bytes(p, 36);
+            std::array<std::uint8_t, 36> record{};
+            package.read_into(p, record);
             const BinaryView d(record, p);
             Sound sound;
             sound.name = package.string_pointer(d.u32(0));
@@ -448,10 +545,24 @@ const GameAudio::AudioGroup *GameAudio::load_audio_group(int group) {
     return &audio_groups_.emplace(group, std::move(loaded)).first->second;
 }
 bool GameAudio::load_group(int group) {
+#if REGML_DSI
+    if (group == 0)
+        return true;
+    if (group > 0 && group <= 4096) {
+        dsi_loaded_groups_.insert(group);
+        return true;
+    }
+    return false;
+#else
     return group == 0 || load_audio_group(group) != nullptr;
+#endif
 }
 bool GameAudio::group_is_loaded(int group) const {
+#if REGML_DSI
+    return group == 0 || audio_groups_.contains(group) || dsi_loaded_groups_.contains(group);
+#else
     return group == 0 || audio_groups_.contains(group);
+#endif
 }
 std::optional<GameAudio::AudioData> GameAudio::audio_data(const Sound &sound) {
     constexpr std::uint32_t embedded_flag = 0x1;
@@ -502,6 +613,23 @@ std::string_view GameAudio::sound_name(int sound) const noexcept {
     return found == stream_sounds_.end() ? std::string_view{} : std::string_view{found->second.name};
 }
 std::unique_ptr<GameAudio::Clip> GameAudio::decode(std::vector<std::uint8_t> owned_bytes) {
+#if REGML_DSI
+    std::size_t frames = dsi_default_streamed_frames;
+    if (const auto probed = probe_wave_frames(
+            owned_bytes.size(), [&](std::size_t rel, std::span<std::uint8_t> out) {
+                if (rel > owned_bytes.size() || out.size() > owned_bytes.size() - rel)
+                    return false;
+                std::memcpy(out.data(), owned_bytes.data() + rel, out.size());
+                return true;
+            })) {
+        frames = *probed;
+    }
+    std::vector<std::uint8_t>().swap(owned_bytes);
+    auto clip = std::make_unique<Clip>();
+    clip->silent = true;
+    clip->streamed_frames = frames;
+    return clip;
+#else
     const std::span<const std::uint8_t> bytes(owned_bytes);
     std::vector<float> source;
     long rate = 0;
@@ -638,6 +766,7 @@ std::unique_ptr<GameAudio::Clip> GameAudio::decode(std::vector<std::uint8_t> own
         }
     }
     return clip;
+#endif
 }
 std::vector<std::uint8_t> GameAudio::read_audio(int id) {
     const auto *sound = find_sound(id);
@@ -666,6 +795,71 @@ GameAudio::Clip *GameAudio::load(int id) {
     if (sound.clip)
         return sound.clip.get();
     const auto data = audio_data(sound);
+#if REGML_DSI
+    std::size_t frames = dsi_default_streamed_frames;
+    if (data) {
+        const std::size_t length = data->length;
+        if (length >= 12) {
+            std::array<std::uint8_t, 4> signature{};
+            data->package->read_into(data->offset, signature);
+            if (std::memcmp(signature.data(), "RIFF", 4) == 0) {
+                if (const auto probed =
+                        probe_wave_frames(length, [&](std::size_t rel, std::span<std::uint8_t> out) {
+                            if (rel > length || out.size() > length - rel)
+                                return false;
+                            data->package->read_into(data->offset + rel, out);
+                            return true;
+                        })) {
+                    frames = *probed;
+                }
+            }
+        }
+    } else if (!sound.filename.empty()) {
+        std::optional<std::filesystem::path> resolved = find_audio_file(directory_, sound.filename);
+        if (!resolved) {
+            std::error_code error;
+            const std::filesystem::path direct(sound.filename);
+            if (std::filesystem::is_regular_file(direct, error) && !error)
+                resolved = direct;
+        }
+        if (resolved) {
+            std::ifstream external(*resolved, std::ios::binary | std::ios::ate);
+            if (external) {
+                const auto pos = external.tellg();
+                if (pos >= 12) {
+                    const auto length_u64 = static_cast<std::uint64_t>(static_cast<std::streamoff>(pos));
+                    if (length_u64 <= std::numeric_limits<std::size_t>::max()) {
+                        const auto file_size = static_cast<std::size_t>(length_u64);
+                        std::array<std::uint8_t, 4> signature{};
+                        external.seekg(0);
+                        external.read(reinterpret_cast<char *>(signature.data()), signature.size());
+                        if (external && std::memcmp(signature.data(), "RIFF", 4) == 0) {
+                            if (const auto probed = probe_wave_frames(
+                                    file_size, [&](std::size_t rel, std::span<std::uint8_t> out) {
+                                        if (rel > file_size || out.size() > file_size - rel)
+                                            return false;
+                                        external.clear();
+                                        external.seekg(static_cast<std::streamoff>(rel));
+                                        external.read(reinterpret_cast<char *>(out.data()),
+                                                      static_cast<std::streamsize>(out.size()));
+                                        return static_cast<bool>(external) &&
+                                               static_cast<std::size_t>(external.gcount()) == out.size();
+                                    })) {
+                                frames = *probed;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    auto clip = std::make_unique<Clip>();
+    clip->silent = true;
+    clip->streamed_frames = frames;
+    clip->gain = sound.gain;
+    sound.clip = std::move(clip);
+    return sound.clip.get();
+#else
     const auto path = !data && !sound.filename.empty() ? resolve_audio_file(directory_, sound.filename)
                                                        : std::filesystem::path{};
 #if REGML_WII
@@ -747,6 +941,7 @@ GameAudio::Clip *GameAudio::load(int id) {
     sound.clip = decode(read_audio(id));
     sound.clip->gain = sound.gain;
     return sound.clip.get();
+#endif
 }
 int GameAudio::create_stream(std::string_view filename) {
     const int id = next_stream_++;

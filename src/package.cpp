@@ -12,6 +12,10 @@ namespace regml {
 struct Package::FileReader {
     std::ifstream stream;
     std::mutex mutex;
+    static constexpr std::size_t kCacheSize = 65536;
+    std::vector<std::uint8_t> cache;
+    std::size_t cache_offset = 0;
+    std::size_t cache_len = 0;
     explicit FileReader(std::ifstream file) : stream(std::move(file)) {}
 };
 Package Package::load(const std::filesystem::path &path, LoadLimits limits) {
@@ -62,10 +66,30 @@ void Package::read_into(std::size_t offset, std::span<std::uint8_t> output) cons
         throw Error(ErrorKind::io, "package reader is unavailable", offset);
     std::scoped_lock lock(reader_->mutex);
     auto &stream = reader_->stream;
+    if (length == 0)
+        return;
+    if (length <= FileReader::kCacheSize) {
+        if (offset < reader_->cache_offset ||
+            offset + length > reader_->cache_offset + reader_->cache_len) {
+            if (reader_->cache.empty())
+                reader_->cache.resize(FileReader::kCacheSize);
+            const auto to_read = std::min(FileReader::kCacheSize, size_ - offset);
+            stream.clear();
+            stream.seekg(static_cast<std::streamoff>(offset));
+            stream.read(reinterpret_cast<char *>(reader_->cache.data()),
+                        static_cast<std::streamsize>(to_read));
+            const auto got = static_cast<std::size_t>(stream.gcount());
+            if (got < length)
+                throw Error(ErrorKind::io, "could not read package range", offset);
+            reader_->cache_offset = offset;
+            reader_->cache_len = got;
+        }
+        std::copy_n(reader_->cache.data() + (offset - reader_->cache_offset), length, output.data());
+        return;
+    }
     stream.clear();
     stream.seekg(static_cast<std::streamoff>(offset));
-    if (length)
-        stream.read(reinterpret_cast<char *>(output.data()), static_cast<std::streamsize>(length));
+    stream.read(reinterpret_cast<char *>(output.data()), static_cast<std::streamsize>(length));
     if (!stream)
         throw Error(ErrorKind::io, "could not read package range", offset);
 }

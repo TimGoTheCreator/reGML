@@ -32,7 +32,10 @@ class Canvas {
     }
     [[nodiscard]] int width() const noexcept { return width_; }
     [[nodiscard]] int height() const noexcept { return height_; }
-    [[nodiscard]] std::span<std::uint32_t> pixels() noexcept { return pixels_; }
+    [[nodiscard]] std::span<std::uint32_t> pixels() noexcept {
+        mark_dsi_cache_dirty();
+        return pixels_;
+    }
     [[nodiscard]] std::span<const std::uint32_t> pixels() const noexcept { return pixels_; }
     [[nodiscard]] std::uint32_t pixel(int x, int y) const;
     void clear(std::uint32_t gml_bgr, double alpha = 1.0);
@@ -148,6 +151,16 @@ class Canvas {
     bool color_write_all() const noexcept { return color_write_mask_ == 0xffffffffU; }
     bool standard_blend() const noexcept { return standard_blend_; }
     void release_readback_scratch() const noexcept;
+    void mark_dsi_cache_dirty() const noexcept {
+#if REGML_DSI
+        dsi_cache_dirty_ = true;
+#endif
+    }
+#if REGML_DSI
+    std::uint64_t dsi_surface_cache_key() const noexcept;
+    mutable std::shared_ptr<std::uint64_t> dsi_cache_key_;
+    mutable bool dsi_cache_dirty_ = true;
+#endif
     struct CoordinateScale {
         double &active;
         double factor;

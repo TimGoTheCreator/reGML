@@ -5,6 +5,7 @@
 #include "linker.hpp"
 #include "lookup.hpp"
 #include "package.hpp"
+#include "pack_dsi.hpp"
 #include "play.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -52,6 +53,7 @@ void help() {
            "  regml gmrt run-function <game.wad> <module> <function> [--trace]\n"
            "  regml gmrt run-ir-function <module.gmir> <function> [--trace]\n"
            "  regml vm-demo [--trace]\n"
+           "  regml pack-dsi <data.win> [out-dir] [--scale 0.5|1] [--max-dim N]\n"
            "  regml --help | --version\n"
            "Run options: --frames N, --headless, --hidden, --screenshot FILE,\n"
            "             --input-script FILE, --seed N, --save-dir DIR, --speed Nx,\n"
@@ -217,7 +219,7 @@ int command(int argc, char **argv) {
                     continue;
                 std::cout << "FUNCTION\t" << function.occurrences << "\t0x" << std::hex
                           << function.first_address << std::dec << "\t"
-                          << (defined_names.contains(function.name) ? "1" : "0") << "\t" << function.name
+                          << (defined_names.contains(std::string(function.name)) ? "1" : "0") << "\t" << function.name
                           << '\n';
             }
             return 0;
@@ -453,6 +455,49 @@ int command(int argc, char **argv) {
         std::cout << "\nFrame hash: " << std::hex << report.frame_hash << std::dec << '\n';
         if (!options.screenshot.empty())
             std::cout << "Screenshot: " << options.screenshot.string() << '\n';
+        return 0;
+    }
+    if (name == "pack-dsi") {
+        if (argc < 3)
+            throw regml::Error(regml::ErrorKind::usage, "pack-dsi requires a data.win path");
+        const std::filesystem::path package_path = argv[2];
+        std::filesystem::path out_dir;
+        int arg_index = 3;
+        if (arg_index < argc && std::string_view(argv[arg_index]).rfind("--", 0) != 0)
+            out_dir = argv[arg_index++];
+        else if (package_path.has_parent_path())
+            out_dir = package_path.parent_path();
+        else
+            out_dir = ".";
+
+        double scale = 0.5;
+        std::uint32_t max_dim = 1024;
+        for (; arg_index < argc; ++arg_index) {
+            const std::string_view flag = argv[arg_index];
+            if (flag == "--scale" || flag == "--max-dim") {
+                if (++arg_index >= argc)
+                    throw regml::Error(regml::ErrorKind::usage, "missing value for " + std::string(flag));
+                if (flag == "--scale") {
+                    const std::string text(argv[arg_index]);
+                    char *end = nullptr;
+                    errno = 0;
+                    const double parsed = std::strtod(text.c_str(), &end);
+                    if (text.empty() || errno == ERANGE || end != text.c_str() + text.size() ||
+                        !std::isfinite(parsed) || parsed <= 0.0 || parsed > 4.0)
+                        throw regml::Error(regml::ErrorKind::usage,
+                                           "--scale must be a positive number in (0, 4]");
+                    scale = parsed;
+                } else {
+                    const auto parsed = parse_index(argv[arg_index]);
+                    if (parsed == 0 || parsed > 8192)
+                        throw regml::Error(regml::ErrorKind::usage, "--max-dim must be in [1, 8192]");
+                    max_dim = static_cast<std::uint32_t>(parsed);
+                }
+            } else {
+                throw regml::Error(regml::ErrorKind::usage, "unknown pack-dsi option: " + std::string(flag));
+            }
+        }
+        regml::pack_dsi(package_path, out_dir, scale, max_dim);
         return 0;
     }
     throw regml::Error(regml::ErrorKind::usage, "unknown command: " + std::string(name));

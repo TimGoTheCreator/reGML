@@ -4,10 +4,11 @@
 #include <array>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 namespace regml {
 struct PackageSymbol {
-    std::string name;
+    std::string_view name;
     std::int32_t instance_type = 0, variable_id = 0;
     std::uint32_t occurrences = 0, first_address = 0;
 };
@@ -33,6 +34,15 @@ struct LinkedPackage {
     std::array<std::size_t, 64> recent_programs{};
     std::size_t recent_program_count = 0, recent_program_cursor = 0;
     Program &program(const Package &package, std::size_t index);
+    [[nodiscard]] const Program &program_skeleton(std::size_t index) const {
+        const auto program_index = shared_code ? code_to_program.at(index) : index;
+        return programs.at(program_index);
+    }
+    [[nodiscard]] Instruction decode_streamed_instruction(const Package &package,
+                                                          std::size_t code_index,
+                                                          std::size_t pc,
+                                                          std::vector<std::uint8_t> &window,
+                                                          std::size_t &window_offset) const;
     void release_program(std::size_t program_index);
     void release_programs(std::span<const std::size_t> active_programs = {});
     std::vector<PackageSymbol> variables, functions;
