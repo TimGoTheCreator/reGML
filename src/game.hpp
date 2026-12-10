@@ -25,6 +25,9 @@ class GameSession {
         double draw_finish_ms = 0;
         double draw_depth_visual_ms = 0;
         double draw_instance_body_ms = 0;
+        int hottest_draw_code = -1;
+        double hottest_draw_ms = 0;
+        std::size_t hottest_draw_insns = 0;
         std::string draw_object_hotspots;
         double draw_tile_ms = 0;
         double draw_layer_visual_ms = 0;

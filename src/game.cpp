@@ -1122,6 +1122,7 @@ struct GameSession::Impl {
         draw_text,
         draw_text_color,
         draw_text_transformed,
+        draw_text_transformed_color,
         draw_sprite,
         draw_sprite_ext,
         draw_self,
@@ -1131,6 +1132,8 @@ struct GameSession::Impl {
         draw_rectangle,
         draw_rectangle_color,
         string_char_at,
+        string_copy,
+        string_pos,
         string_length,
         string_width,
         string_height,
@@ -1162,6 +1165,8 @@ struct GameSession::Impl {
             if (name == "draw_text") return FastBuiltin::draw_text;
             if (name == "draw_text_color" || name == "draw_text_colour") return FastBuiltin::draw_text_color;
             if (name == "draw_text_transformed") return FastBuiltin::draw_text_transformed;
+            if (name == "draw_text_transformed_color" || name == "draw_text_transformed_colour")
+                return FastBuiltin::draw_text_transformed_color;
             if (name == "draw_sprite") return FastBuiltin::draw_sprite;
             if (name == "draw_sprite_ext") return FastBuiltin::draw_sprite_ext;
             if (name == "draw_self") return FastBuiltin::draw_self;
@@ -1174,6 +1179,8 @@ struct GameSession::Impl {
             break;
         case 's':
             if (name == "string_char_at") return FastBuiltin::string_char_at;
+            if (name == "string_copy") return FastBuiltin::string_copy;
+            if (name == "string_pos") return FastBuiltin::string_pos;
             if (name == "string_length" || name == "string_byte_length" || name == "strlen")
                 return FastBuiltin::string_length;
             if (name == "string_width") return FastBuiltin::string_width;
@@ -1238,24 +1245,32 @@ struct GameSession::Impl {
     }
     const ProgramExecMeta *ensure_program_exec_meta(int code, const Program &program) {
         const auto n = program.instructions.size();
-        if (code < 0 || n == 0 || n > 2048)
+        if (code < 0 || n == 0 || n > 4096)
             return nullptr;
-        std::size_t lru_idx = 0;
-        std::size_t oldest_frame = std::numeric_limits<std::size_t>::max();
-        for (std::size_t i = 0; i < program_exec_meta.size(); ++i) {
-            auto &entry = program_exec_meta[i];
-            if (entry.code == code && entry.instruction_count == n && entry.stack_types.size() == n) {
-                entry.last_used_frame = frame;
-                return &entry;
-            }
-            if (entry.code < 0) {
-                lru_idx = i;
-                oldest_frame = 0;
-                break;
-            }
-            if (entry.last_used_frame < oldest_frame) {
-                oldest_frame = entry.last_used_frame;
-                lru_idx = i;
+        auto &direct = program_exec_meta[static_cast<std::size_t>(code) & 63U];
+        if (direct.code == code && direct.instruction_count == n && direct.stack_types.size() == n) {
+            direct.last_used_frame = frame;
+            return &direct;
+        }
+        std::size_t lru_idx = static_cast<std::size_t>(code) & 63U;
+        if (direct.code < 0) {
+            lru_idx = static_cast<std::size_t>(code) & 63U;
+        } else {
+            std::size_t oldest_frame = std::numeric_limits<std::size_t>::max();
+            for (std::size_t i = 0; i < program_exec_meta.size(); ++i) {
+                auto &entry = program_exec_meta[i];
+                if (entry.code == code && entry.instruction_count == n && entry.stack_types.size() == n) {
+                    entry.last_used_frame = frame;
+                    return &entry;
+                }
+                if (entry.code < 0) {
+                    lru_idx = i;
+                    break;
+                }
+                if (entry.last_used_frame < oldest_frame) {
+                    oldest_frame = entry.last_used_frame;
+                    lru_idx = i;
+                }
             }
         }
         auto &meta = program_exec_meta[lru_idx];
@@ -1285,6 +1300,14 @@ struct GameSession::Impl {
             }
         }
         return &meta;
+    }
+    int hottest_draw_code = -1;
+    double hottest_draw_ms = 0;
+    std::size_t hottest_draw_insns = 0;
+    std::uint32_t shared_cache_generation = 0x80000001U;
+    void bump_shared_cache_generation() noexcept {
+        if (++shared_cache_generation == 0)
+            shared_cache_generation = 0x80000001U;
     }
     struct VmScratch {
         VariableStore locals;
@@ -3533,6 +3556,7 @@ struct GameSession::Impl {
                 unregister_instance_store(i);
             return remove;
         });
+        bump_shared_cache_generation();
 #if REGML_LOW_MEMORY
         // only the current room needs its placements, views, and tiles loaded
         if (current_room >= 0) {
@@ -3668,9 +3692,13 @@ struct GameSession::Impl {
     static void jit_release_u32(std::uint32_t lo, std::uint32_t hi) noexcept {
         Value::release_raw_bits((static_cast<std::uint64_t>(hi) << 32) | lo);
     }
-    static void jit_push_str(DsiJitState *st, std::uint32_t ref_val) {
-        auto *impl = static_cast<Impl *>(st->impl);
-        jit_push_val(st, PackageString{impl->package.string_at(ref_val)});
+    static void jit_push_str(DsiJitState *st, std::uint32_t ref_val) noexcept {
+        try {
+            auto *impl = static_cast<Impl *>(st->impl);
+            jit_push_val(st, PackageString{impl->package.string_at(ref_val)});
+        } catch (...) {
+            st->had_error = 1;
+        }
     }
     static std::uint32_t jit_truthy(DsiJitState *st) noexcept {
         const Value v = jit_pop_val(st);
@@ -3694,15 +3722,16 @@ struct GameSession::Impl {
             (writing ? impl->linked.variables[id].write_side_effect : impl->linked.variables[id].read_side_effect);
         if (ins.symbol_id != Instruction::no_symbol && !side_effect && kind == 0xa0) {
             auto &cached = scratch.variable_cache[id & 255U];
-            if (cached.generation == st->var_gen && cached.symbol == id && cached.value) {
-                if (encoded_scope == -7 && cached.store == &locals) {
+            if (cached.symbol == id && cached.value) {
+                if (encoded_scope == -7 && cached.generation == st->var_gen && cached.store == &locals) {
                     if (writing) {
                         *cached.value = write_val;
                         return write_val;
                     }
                     return *cached.value;
                 }
-                if (!struct_self && self && (encoded_scope == -1 || encoded_scope == -6)) {
+                if (!struct_self && self && (encoded_scope == -1 || encoded_scope == -6) &&
+                    cached.generation == st->shared_gen) {
                     if (cached.store == &self->vars && cached.engine_size == impl->engine.size()) {
                         if (writing) {
                             *cached.value = write_val;
@@ -3719,7 +3748,7 @@ struct GameSession::Impl {
                         return *cached.value;
                     }
                 }
-                if (encoded_scope == -5 && cached.store == &impl->globals) {
+                if (encoded_scope == -5 && cached.generation == st->shared_gen && cached.store == &impl->globals) {
                     if (writing) {
                         *cached.value = write_val;
                         return write_val;
@@ -3762,7 +3791,49 @@ struct GameSession::Impl {
                 scope = jit_as_int(receiver);
             }
         }
+        if (!explicit_struct && !struct_self && !writing && name.starts_with("bbox_")) {
+            const auto *found = impl->first_target_for_variable(scope, self, other);
+            if (!found)
+                return 0.0;
+            const auto b = impl->bounds(*found);
+            if (name == "bbox_left")
+                return std::floor(b.left);
+            if (name == "bbox_right")
+                return std::ceil(b.right) - 1;
+            if (name == "bbox_top")
+                return std::floor(b.top);
+            if (name == "bbox_bottom")
+                return std::ceil(b.bottom) - 1;
+        }
+        if (!explicit_struct && !struct_self && !writing &&
+            (name == "sprite_width" || name == "sprite_height" || name == "sprite_xoffset" ||
+             name == "sprite_yoffset" || name == "image_number")) {
+            const auto *found = impl->first_target_for_variable(scope, self, other);
+            if (!found)
+                return 0.0;
+            const auto sp_it = found->vars.find("sprite_index");
+            if (sp_it == found->vars.end())
+                return 0.0;
+            const int sid = number(sp_it->second);
+            if (!impl->assets.sprite_exists(sid))
+                return 0.0;
+            const auto &spr = impl->assets.sprite(sid);
+            auto scale_val = [&](const char *key) {
+                const auto it = found->vars.find(key);
+                return it != found->vars.end() ? value_number(it->second) : 1.0;
+            };
+            if (name == "sprite_width")
+                return static_cast<double>(spr.width) * scale_val("image_xscale");
+            if (name == "sprite_height")
+                return static_cast<double>(spr.height) * scale_val("image_yscale");
+            if (name == "sprite_xoffset")
+                return static_cast<double>(spr.ox) * scale_val("image_xscale");
+            if (name == "sprite_yoffset")
+                return static_cast<double>(spr.oy) * scale_val("image_yscale");
+            return static_cast<double>(spr.frames.size());
+        }
         VariableStore *store = nullptr;
+        bool multi_target = false;
         const bool struct_scope = scope == -1 || scope == -6;
         const bool struct_store = explicit_struct || (struct_self && struct_scope);
         const bool static_store = scope == -16;
@@ -3775,30 +3846,76 @@ struct GameSession::Impl {
             if (!sp)
                 sp = make_struct();
             store = &sp->variables;
-        } else if (scope == -7) {
-            store = &locals;
         } else if (scope == -5) {
             store = &impl->globals;
-        } else if (auto *target = impl->first_target_for_variable(scope, self, other)) {
-            store = &target->vars;
+        } else if (scope == -7 || name.starts_with("argument")) {
+            store = &locals;
+        } else if (impl->engine.contains(name) ||
+                   (kind == 0xa0 && ins.opcode() == Opcode::push_builtin &&
+                    (!self || !self->vars.contains(name)))) {
+            store = &impl->engine;
+        } else if (scope == -1 && !self) {
+            store = &impl->globals;
+        } else if ((scope == -1 || scope == -6) && self) {
+            store = &self->vars;
+        } else if (scope == -2 && other) {
+            store = &other->vars;
+        } else {
+            multi_target = writing;
+            if (!writing) {
+                auto *found = impl->first_target_for_variable(scope, self, other);
+                if (!found)
+                    return impl->missing_target_builtin_default(symbol.name);
+                store = &found->vars;
+            }
         }
-        if (!store) {
-            if (!writing)
-                return std::int32_t{0};
-            return write_val;
-        }
-        if (array_index >= 0) {
-            auto base = store->find(symbol.name);
-            if (writing && base == store->end())
-                base = store->emplace(symbol.name, ArrayPtr(new ArrayValue)).first;
-            if (base != store->end()) {
+        auto access = [&](VariableStore *target_store) -> Value {
+            if (!writing && name == "undefined")
+                return std::monostate{};
+            if (!writing && target_store == &locals && name == "argument_count" && !locals.contains(name))
+                return static_cast<std::int32_t>(st->arg_count);
+            if (!writing && target_store == &locals && !locals.contains(name) &&
+                name.starts_with("argument") && name.size() > 8 &&
+                std::all_of(name.begin() + 8, name.end(),
+                            [](unsigned char ch) { return std::isdigit(ch) != 0; }))
+                return std::monostate{};
+            if (target_store == &locals && name.starts_with("argument[") && target_store->contains(name)) {
+                if (writing)
+                    (*target_store)[name] = write_val;
+                return target_store->at(name);
+            }
+            if (array_index >= 0) {
+                auto base = target_store->find(symbol.name);
+                if (base == target_store->end()) {
+                    if (const auto flat = target_store->find(name); flat != target_store->end()) {
+                        if (writing)
+                            flat->second = write_val;
+                        return writing ? write_val : flat->second;
+                    }
+                    if (!writing && kind != 0x90)
+                        return std::monostate{};
+                    base = target_store->emplace(symbol.name, ArrayPtr(new ArrayValue)).first;
+                }
                 auto array = value_get_if<ArrayPtr>(&base->second);
-                if (writing && (!array || !*array)) {
+                if ((writing || kind == 0x90) && (!array || !*array)) {
                     base->second = ArrayPtr(new ArrayValue);
                     array = value_get_if<ArrayPtr>(&base->second);
                 }
                 if (array && *array) {
                     const int row = array_index / 32000, col = array_index % 32000;
+                    if (kind == 0x90) {
+                        if (array->use_count() > 2) {
+                            base->second = ArrayPtr(new ArrayValue(**array));
+                            array = value_get_if<ArrayPtr>(&base->second);
+                        }
+                        auto *element = (*array)->elements.find(array_index);
+                        if (!element || !value_holds<ArrayPtr>(*element) || !value_get<ArrayPtr>(*element)) {
+                            (*array)->elements[array_index] = ArrayPtr(new ArrayValue);
+                            auto &length = (*array)->row_lengths[row];
+                            length = std::max<std::int32_t>(length, static_cast<std::int32_t>(col + 1));
+                        }
+                        return (*array)->elements.at(array_index);
+                    }
                     if (writing) {
                         if (array->use_count() > 2) {
                             base->second = ArrayPtr(new ArrayValue(**array));
@@ -3811,197 +3928,605 @@ struct GameSession::Impl {
                     }
                     const auto length = (*array)->row_lengths.find(row);
                     if (length == (*array)->row_lengths.end() || col >= length->second)
-                        return std::monostate{};
+                        return std::int32_t{0};
                     const auto *element = (*array)->elements.find(array_index);
-                    return element ? *element : Value{std::monostate{}};
+                    return element ? *element : Value{std::int32_t{0}};
                 }
+                return std::int32_t{0};
             }
-        }
-        if (writing) {
-            if (store == &self->vars && symbol.write_side_effect) {
-                if (symbol.name == "depth") {
-                    self->manual_depth = true;
-                } else if (symbol.name == "layer") {
-                    self->manual_depth = false;
+            if (writing) {
+                if (self && target_store == &self->vars && symbol.write_side_effect) {
+                    if (symbol.name == "depth")
+                        self->manual_depth = true;
+                    else if (symbol.name == "layer")
+                        self->manual_depth = false;
+                } else if (other && target_store == &other->vars && symbol.write_side_effect) {
+                    if (symbol.name == "depth")
+                        other->manual_depth = true;
+                    else if (symbol.name == "layer")
+                        other->manual_depth = false;
                 }
-            }
-            const auto [it, _] = store->insert_or_assign(name, write_val);
-            if (store == &self->vars)
-                impl->note_instance_geometry_write(store, symbol.name);
-            if (!side_effect && kind == 0xa0 && (store == &locals || store == &self->vars || store == &impl->globals)) {
-                scratch.variable_cache[id & 255U] = {
-                    store, &it->second, static_cast<std::uint32_t>(id), st->var_gen,
-                    static_cast<std::uint32_t>(impl->engine.size())};
-            }
-            return write_val;
-        }
-        if (store == &locals && !locals.contains(name) && name == "argument_count")
-            return std::int32_t{0};
-        if (auto it = store->find(name); it != store->end()) {
-            if (!side_effect && kind == 0xa0 && (store == &locals || store == &self->vars || store == &impl->globals)) {
-                scratch.variable_cache[id & 255U] = {
-                    store, &it->second, static_cast<std::uint32_t>(id), st->var_gen,
-                    static_cast<std::uint32_t>(impl->engine.size())};
-            }
-            return it->second;
-        }
-        if (store == &self->vars) {
-            if (auto eit = impl->engine.find(name); eit != impl->engine.end()) {
-                if (!side_effect && kind == 0xa0) {
+                const auto [it, _] = target_store->insert_or_assign(name, write_val);
+                if (self && target_store == &self->vars)
+                    impl->note_instance_geometry_write(target_store, symbol.name);
+                else if (other && target_store == &other->vars)
+                    impl->note_instance_geometry_write(target_store, symbol.name);
+                if (!side_effect && kind == 0xa0 &&
+                    (target_store == &locals || (self && target_store == &self->vars) ||
+                     target_store == &impl->globals)) {
+                    const auto gen = target_store == &locals ? st->var_gen : st->shared_gen;
                     scratch.variable_cache[id & 255U] = {
-                        &impl->engine, &eit->second, static_cast<std::uint32_t>(id), st->var_gen,
+                        target_store, &it->second, static_cast<std::uint32_t>(id), gen,
                         static_cast<std::uint32_t>(impl->engine.size())};
                 }
-                return eit->second;
+                if (target_store == &impl->engine && name == "room")
+                    impl->pending_room = number(write_val);
+                if (!struct_store && !static_store && target_store != &impl->engine &&
+                    target_store != &impl->globals && target_store != &locals) {
+                    auto num_or = [&](const char *key) {
+                        const auto fit = target_store->find(key);
+                        return fit != target_store->end() ? value_number(fit->second) : 0.0;
+                    };
+                    if (name == "speed" || name == "direction") {
+                        const double rad = num_or("direction") * 3.141592653589793 / 180,
+                                     spd = num_or("speed");
+                        (*target_store)["hspeed"] = spd * std::cos(rad);
+                        (*target_store)["vspeed"] = -spd * std::sin(rad);
+                    }
+                    if (name == "hspeed" || name == "vspeed") {
+                        const double h = num_or("hspeed"),
+                                     v = num_or("vspeed");
+                        (*target_store)["speed"] = std::hypot(h, v);
+                        if (h != 0 || v != 0)
+                            (*target_store)["direction"] =
+                                std::fmod(std::atan2(-v, h) * 180 / 3.141592653589793 + 360, 360);
+                    }
+                }
+                return write_val;
+            }
+            if (name == "instance_count")
+                return static_cast<std::int32_t>(impl->instances.size());
+            if (auto it = target_store->find(name); it != target_store->end()) {
+                const bool cacheable = !side_effect && kind == 0xa0 &&
+                                       (target_store == &locals || (self && target_store == &self->vars) ||
+                                        target_store == &impl->globals ||
+                                        (target_store == &impl->engine && name != "event_type" &&
+                                         name != "event_number"));
+                if (cacheable) {
+                    const auto gen = target_store == &locals ? st->var_gen : st->shared_gen;
+                    scratch.variable_cache[id & 255U] = {
+                        target_store, &it->second, static_cast<std::uint32_t>(id), gen,
+                        static_cast<std::uint32_t>(impl->engine.size())};
+                }
+                return it->second;
+            }
+            if (struct_store) {
+                const StructValue *struct_target = explicit_struct ? explicit_struct.get() : struct_self.get();
+                if (const auto *inherited = impl->find_struct_variable(struct_target->static_parent.get(), name))
+                    return *inherited;
+            }
+            if (name.starts_with("u_") || name.starts_with("tex_"))
+                return std::int32_t{-1};
+            return std::int32_t{0};
+        };
+        if (multi_target) {
+            impl->visit_target_candidates(scope, [&](const InstancePtr &target) {
+                if (target->alive && !target->deactivated)
+                    access(&target->vars);
+                return false;
+            });
+            return write_val;
+        }
+        return access(store);
+    }
+    static void jit_var_read(DsiJitState *st, std::uint32_t instr_idx) noexcept {
+        const auto &ins = st->program->instructions[instr_idx];
+        const auto id = static_cast<std::size_t>(ins.symbol_id);
+        if (id != Instruction::no_symbol && ((ins.reference_value() >> 24) & 0xf8) == 0xa0) {
+            auto *impl = static_cast<Impl *>(st->impl);
+            if (!impl->linked.variables[id].read_side_effect) {
+                const auto &cached = static_cast<VmScratch *>(st->scratch)->variable_cache[id & 255U];
+                if (cached.symbol == id && cached.value) {
+                    const int encoded_scope =
+                        regml::bit_cast<std::int16_t>(static_cast<std::uint16_t>(ins.word));
+                    bool hit = false;
+                    if (encoded_scope == -7) {
+                        hit = (cached.generation == st->var_gen && cached.store == st->locals_ptr);
+                    } else if (encoded_scope == -5) {
+                        hit = (cached.generation == st->shared_gen && cached.store == st->globals_ptr);
+                    } else if (encoded_scope == -1 || encoded_scope == -6) {
+                        hit = (cached.generation == st->shared_gen &&
+                               ((st->self_vars_ptr && cached.store == st->self_vars_ptr &&
+                                 cached.engine_size == st->engine_size) ||
+                                cached.store == &impl->engine));
+                    }
+                    if (hit) {
+                        if (st->sp >= st->sp_limit) {
+                            st->had_error = 1;
+                            return;
+                        }
+                        const std::uint64_t bits = cached.value->raw_bits();
+                        Value::retain_raw_bits(bits);
+                        *st->sp++ = bits;
+                        return;
+                    }
+                }
             }
         }
-        return std::int32_t{0};
+        try {
+            jit_push_val(st, jit_var_access(st, ins, false));
+        } catch (...) {
+            st->had_error = 1;
+        }
     }
-    static void jit_var_read(DsiJitState *st, std::uint32_t instr_idx) {
+    static void jit_var_write(DsiJitState *st, std::uint32_t instr_idx) noexcept {
         const auto &ins = st->program->instructions[instr_idx];
-        jit_push_val(st, jit_var_access(st, ins, false));
-    }
-    static void jit_var_write(DsiJitState *st, std::uint32_t instr_idx) {
-        const auto &ins = st->program->instructions[instr_idx];
-        if (ins.type1 != DataType::variable) {
-            const Value v = jit_pop_val(st);
-            jit_var_access(st, ins, true, v);
-            return;
-        }
-        const auto kind = (ins.reference_value() >> 24) & 0xf8;
-        if (kind == 0xa0) {
-            const Value v = jit_pop_val(st);
-            jit_var_access(st, ins, true, v);
-            return;
-        }
-        std::array<Value, 3> addr;
-        std::size_t ac = 0;
-        auto *impl = static_cast<Impl *>(st->impl);
-        if (kind == 0) {
-            addr[1] = jit_pop_val(st);
-            addr[0] = jit_pop_val(st);
-            ac = 2;
-            if (jit_as_int(addr[0]) == -9)
-                addr[ac++] = jit_pop_val(st);
-        } else if (kind == 0x80) {
-            addr[0] = jit_pop_val(st);
-            ac = 1;
-            if (jit_as_int(addr[0]) == -9)
-                addr[ac++] = jit_pop_val(st);
-        }
-        const Value v = jit_pop_val(st);
-        if (kind == 0x80) {
-            if (ac == 2) jit_push_val(st, std::move(addr[1]));
-            if (ac > 0) jit_push_val(st, std::move(addr[0]));
-        } else if (kind == 0) {
-            if (ac == 3) jit_push_val(st, std::move(addr[2]));
-            if (ac > 1) jit_push_val(st, std::move(addr[0]));
-            if (ac > 0) jit_push_val(st, std::move(addr[1]));
-        }
-        jit_var_access(st, ins, true, v);
-    }
-    static void jit_binop(DsiJitState *st, std::uint32_t instr_idx) {
-        auto *impl = static_cast<Impl *>(st->impl);
-        const auto &ins = st->program->instructions[instr_idx];
-        const auto op = ins.opcode();
-        const Value right = jit_pop_val(st);
-        const Value left = jit_pop_val(st);
-        if (op == Opcode::cmp && (value_holds<std::monostate>(left) || value_holds<std::monostate>(right))) {
-            const bool eq = value_holds<std::monostate>(left) && value_holds<std::monostate>(right);
-            jit_push_val(st, ins.comparison() == 3 ? eq : ins.comparison() == 4 ? !eq : false);
-            return;
-        }
-        if (value_is_string(left) && value_is_string(right)) {
-            const auto a = value_string_view(left), b = value_string_view(right);
-            if (op == Opcode::add) {
-                std::string res;
-                res.reserve(a.size() + b.size());
-                res.append(a).append(b);
-                jit_push_val(st, std::move(res));
-            } else if (op == Opcode::cmp) {
-                const int c = a.compare(b);
-                jit_push_val(st, ins.comparison() == 1 ? c < 0 : ins.comparison() == 2 ? c <= 0
-                               : ins.comparison() == 3 ? c == 0 : ins.comparison() == 4 ? c != 0
-                               : ins.comparison() == 5 ? c >= 0 : c > 0);
+        const auto id = static_cast<std::size_t>(ins.symbol_id);
+        if (ins.type1 == DataType::variable && id != Instruction::no_symbol &&
+            ((ins.reference_value() >> 24) & 0xf8) == 0xa0) {
+            auto *impl = static_cast<Impl *>(st->impl);
+            if (!impl->linked.variables[id].write_side_effect) {
+                const auto &cached = static_cast<VmScratch *>(st->scratch)->variable_cache[id & 255U];
+                if (cached.symbol == id && cached.value) {
+                    const int encoded_scope =
+                        regml::bit_cast<std::int16_t>(static_cast<std::uint16_t>(ins.word));
+                    bool hit = false;
+                    if (encoded_scope == -7) {
+                        hit = (cached.generation == st->var_gen && cached.store == st->locals_ptr);
+                    } else if (encoded_scope == -5) {
+                        hit = (cached.generation == st->shared_gen && cached.store == st->globals_ptr);
+                    } else if (encoded_scope == -1 || encoded_scope == -6) {
+                        hit = (cached.generation == st->shared_gen &&
+                               ((st->self_vars_ptr && cached.store == st->self_vars_ptr &&
+                                 cached.engine_size == st->engine_size) ||
+                                cached.store == &impl->engine));
+                    }
+                    if (hit) {
+                        if (st->sp <= st->sp_base) {
+                            st->had_error = 1;
+                            return;
+                        }
+                        *cached.value = jit_pop_val(st);
+                        if (st->self_vars_ptr && cached.store == st->self_vars_ptr) {
+                            const auto &self = *static_cast<const InstancePtr *>(st->self);
+                            impl->note_instance_geometry_write(&self->vars, impl->linked.variables[id].name);
+                        }
+                        return;
+                    }
+                }
             }
-            return;
         }
-        const double a = value_number(left), b = value_number(right);
-        if (op == Opcode::cmp) {
-            jit_push_val(st, compare_numbers(a, b, ins.comparison()));
-        } else if (op == Opcode::add) {
-            jit_push_val(st, a + b);
-        } else if (op == Opcode::sub) {
-            jit_push_val(st, a - b);
-        } else if (op == Opcode::mul) {
-            jit_push_val(st, a * b);
-        } else if (op == Opcode::div) {
-            jit_push_val(st, b == 0.0 ? 0.0 : a / b);
+        try {
+            if (ins.type1 != DataType::variable) {
+                const Value v = jit_pop_val(st);
+                jit_var_access(st, ins, true, v);
+                return;
+            }
+            const auto kind = (ins.reference_value() >> 24) & 0xf8;
+            if (kind == 0xa0) {
+                const Value v = jit_pop_val(st);
+                jit_var_access(st, ins, true, v);
+                return;
+            }
+            std::array<Value, 3> addr;
+            std::size_t ac = 0;
+            if (kind == 0 || kind == 0x10 || kind == 0x90) {
+                addr[1] = jit_pop_val(st);
+                addr[0] = jit_pop_val(st);
+                ac = 2;
+                if (jit_as_int(addr[0]) == -9)
+                    addr[ac++] = jit_pop_val(st);
+            } else if (kind == 0x80) {
+                addr[0] = jit_pop_val(st);
+                ac = 1;
+                if (jit_as_int(addr[0]) == -9)
+                    addr[ac++] = jit_pop_val(st);
+            }
+            const Value v = jit_pop_val(st);
+            if (kind == 0x80) {
+                if (ac == 2) jit_push_val(st, std::move(addr[1]));
+                if (ac > 0) jit_push_val(st, std::move(addr[0]));
+            } else if (kind == 0 || kind == 0x10 || kind == 0x90) {
+                if (ac == 3) jit_push_val(st, std::move(addr[2]));
+                if (ac > 1) jit_push_val(st, std::move(addr[0]));
+                if (ac > 0) jit_push_val(st, std::move(addr[1]));
+            }
+            jit_var_access(st, ins, true, v);
+        } catch (...) {
+            st->had_error = 1;
         }
-        (void)impl;
     }
-    static void jit_unop(DsiJitState *st, std::uint32_t instr_idx) {
-        const auto &ins = st->program->instructions[instr_idx];
-        const Value v = jit_pop_val(st);
-        if (ins.opcode() == Opcode::neg) {
-            jit_push_val(st, v.is_int32() ? Value(-v.as_int32()) : Value(-value_number(v)));
-        } else {
-            if (ins.type2() == DataType::boolean)
-                jit_push_val(st, !(value_number(v) > 0.5));
+    static void jit_binop(DsiJitState *st, std::uint32_t instr_idx) noexcept {
+        if (st->sp - 2 >= st->sp_base) {
+            const std::uint64_t lb = st->sp[-2];
+            const std::uint64_t rb = st->sp[-1];
+            constexpr std::uint64_t kInt32Mask = 0xFFFFFFFF00000000ULL;
+            constexpr std::uint64_t kInt32Tag = 0xFFF8000100000000ULL;
+            const bool l_int = (lb & kInt32Mask) == kInt32Tag;
+            const bool r_int = (rb & kInt32Mask) == kInt32Tag;
+            const bool l_num = l_int || ((lb & Value::kNanBoxPrefix) != Value::kNanBoxPrefix);
+            const bool r_num = r_int || ((rb & Value::kNanBoxPrefix) != Value::kNanBoxPrefix);
+            if (l_num && r_num) {
+                auto *impl = static_cast<Impl *>(st->impl);
+                const auto &ins = st->program->instructions[instr_idx];
+                const auto op = ins.opcode();
+                if (l_int && r_int &&
+                    (op == Opcode::rem || op == Opcode::mod || op == Opcode::shl || op == Opcode::shr)) {
+                    const auto l = static_cast<std::int32_t>(static_cast<std::uint32_t>(lb));
+                    const auto r = static_cast<std::int32_t>(static_cast<std::uint32_t>(rb));
+                    if (op == Opcode::shl) {
+                        const auto res = static_cast<std::int32_t>(
+                            static_cast<std::uint32_t>(l) << (static_cast<unsigned>(r) & 31U));
+                        st->sp[-2] = kInt32Tag | static_cast<std::uint32_t>(res);
+                        --st->sp;
+                        return;
+                    }
+                    if (op == Opcode::shr) {
+                        const auto res = static_cast<std::int32_t>(l >> (static_cast<unsigned>(r) & 31U));
+                        st->sp[-2] = kInt32Tag | static_cast<std::uint32_t>(res);
+                        --st->sp;
+                        return;
+                    }
+                    if (op == Opcode::rem) {
+                        const double res = (r == 0) ? 0.0 : static_cast<double>(static_cast<std::int64_t>(l) / static_cast<std::int64_t>(r));
+                        st->sp[-2] = Value(res).raw_bits();
+                        --st->sp;
+                        return;
+                    }
+                    const double res = (r == 0) ? 0.0 : static_cast<double>(static_cast<std::int64_t>(l) % static_cast<std::int64_t>(r));
+                    st->sp[-2] = Value(res).raw_bits();
+                    --st->sp;
+                    return;
+                }
+                if (op == Opcode::add || op == Opcode::sub || op == Opcode::mul || op == Opcode::div ||
+                    op == Opcode::cmp) {
+                    const double a = l_int ? static_cast<double>(static_cast<std::int32_t>(static_cast<std::uint32_t>(lb)))
+                                           : regml::bit_cast<double>(lb);
+                    const double b = r_int ? static_cast<double>(static_cast<std::int32_t>(static_cast<std::uint32_t>(rb)))
+                                           : regml::bit_cast<double>(rb);
+                    std::uint64_t out = 0;
+                    if (op == Opcode::cmp) {
+                        out = compare_numbers(a, b, ins.comparison(), impl->comparison_epsilon)
+                                  ? Value::kImmTrue
+                                  : Value::kImmFalse;
+                    } else if (op == Opcode::add) {
+                        out = Value(a + b).raw_bits();
+                    } else if (op == Opcode::sub) {
+                        out = Value(a - b).raw_bits();
+                    } else if (op == Opcode::mul) {
+                        out = Value(a * b).raw_bits();
+                    } else {
+                        out = Value(b == 0.0 ? 0.0 : a / b).raw_bits();
+                    }
+                    st->sp[-2] = out;
+                    --st->sp;
+                    return;
+                }
+            }
+        }
+        try {
+            auto *impl = static_cast<Impl *>(st->impl);
+            const auto &ins = st->program->instructions[instr_idx];
+            const auto op = ins.opcode();
+            const Value right = jit_pop_val(st);
+            const Value left = jit_pop_val(st);
+            if (op == Opcode::cmp && (value_holds<std::monostate>(left) || value_holds<std::monostate>(right))) {
+                const bool eq = value_holds<std::monostate>(left) && value_holds<std::monostate>(right);
+                jit_push_val(st, ins.comparison() == 3 ? eq : ins.comparison() == 4 ? !eq : false);
+                return;
+            }
+            if (value_is_string(left) && value_is_string(right)) {
+                const auto a = value_string_view(left), b = value_string_view(right);
+                if (op == Opcode::add) {
+                    std::string res;
+                    res.reserve(a.size() + b.size());
+                    res.append(a).append(b);
+                    jit_push_val(st, std::move(res));
+                } else if (op == Opcode::cmp) {
+                    const int c = a.compare(b);
+                    jit_push_val(st, ins.comparison() == 1 ? c < 0 : ins.comparison() == 2 ? c <= 0
+                                   : ins.comparison() == 3 ? c == 0 : ins.comparison() == 4 ? c != 0
+                                   : ins.comparison() == 5 ? c >= 0 : c > 0);
+                }
+                return;
+            }
+            if (op == Opcode::cmp && (value_is_string(left) || value_is_string(right))) {
+                const auto is_numeric = [](const Value &value) {
+                    return value_holds<std::int32_t>(value) || value_holds<double>(value) || value_holds<bool>(value);
+                };
+                auto try_parse_real = [](std::string_view sv, double &out) noexcept -> bool {
+                    while (!sv.empty() &&
+                           (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
+                        sv.remove_prefix(1);
+                    while (!sv.empty() &&
+                           (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n'))
+                        sv.remove_suffix(1);
+                    if (sv.empty())
+                        return false;
+                    std::string s(sv);
+                    char *end = nullptr;
+                    out = std::strtod(s.c_str(), &end);
+                    return end == s.c_str() + s.size() && std::isfinite(out);
+                };
+                const Value &str_val = value_is_string(left) ? left : right;
+                const Value &other_val = value_is_string(left) ? right : left;
+                double parsed = 0.0;
+                if (is_numeric(other_val) && try_parse_real(value_string_view(str_val), parsed)) {
+                    const double a = value_is_string(left) ? parsed : value_number(left);
+                    const double b = value_is_string(right) ? parsed : value_number(right);
+                    jit_push_val(st, compare_numbers(a, b, ins.comparison(), impl->comparison_epsilon));
+                } else {
+                    jit_push_val(st, ins.comparison() == 4);
+                }
+                return;
+            }
+            if (op == Opcode::cmp && (ins.comparison() == 3 || ins.comparison() == 4)) {
+                const auto is_numeric = [](const Value &value) {
+                    return value_holds<std::int32_t>(value) || value_holds<double>(value) || value_holds<bool>(value);
+                };
+                bool equal = false;
+                if (is_numeric(left) && is_numeric(right)) {
+                    equal = compare_numbers(value_number(left), value_number(right), 3, impl->comparison_epsilon);
+                } else if (const auto array_left = value_get_if<ArrayPtr>(&left)) {
+                    if (const auto array_right = value_get_if<ArrayPtr>(&right))
+                        equal = array_left->get() == array_right->get();
+                } else if (const auto function_left = value_get_if<FunctionReference>(&left)) {
+                    if (const auto function_right = value_get_if<FunctionReference>(&right))
+                        equal = function_left->symbol_id == function_right->symbol_id;
+                } else if (const auto callable_left = value_get_if<CallablePtr>(&left)) {
+                    if (const auto callable_right = value_get_if<CallablePtr>(&right))
+                        equal = callable_left->get() == callable_right->get();
+                } else if (const auto struct_left = value_get_if<StructPtr>(&left)) {
+                    if (const auto struct_right = value_get_if<StructPtr>(&right))
+                        equal = struct_left->get() == struct_right->get();
+                }
+                jit_push_val(st, ins.comparison() == 3 ? equal : !equal);
+                return;
+            }
+            const double a = value_number(left), b = value_number(right);
+            if (op == Opcode::cmp) {
+                jit_push_val(st, compare_numbers(a, b, ins.comparison(), impl->comparison_epsilon));
+            } else if (op == Opcode::add) {
+                jit_push_val(st, a + b);
+            } else if (op == Opcode::sub) {
+                jit_push_val(st, a - b);
+            } else if (op == Opcode::mul) {
+                jit_push_val(st, a * b);
+            } else if (op == Opcode::div) {
+                jit_push_val(st, b == 0.0 ? 0.0 : a / b);
+            } else if (op == Opcode::rem) {
+                const auto bi = static_cast<std::int64_t>(b);
+                jit_push_val(st, bi == 0 ? 0.0 : static_cast<double>(static_cast<std::int64_t>(a) / bi));
+            } else if (op == Opcode::mod) {
+                jit_push_val(st, b == 0.0 ? 0.0 : std::fmod(a, b));
+            } else if (op == Opcode::bit_and) {
+                jit_push_val(st, static_cast<std::int32_t>(static_cast<std::uint32_t>(static_cast<std::int64_t>(a)) &
+                                                            static_cast<std::uint32_t>(static_cast<std::int64_t>(b))));
+            } else if (op == Opcode::bit_or) {
+                jit_push_val(st, static_cast<std::int32_t>(static_cast<std::uint32_t>(static_cast<std::int64_t>(a)) |
+                                                            static_cast<std::uint32_t>(static_cast<std::int64_t>(b))));
+            } else if (op == Opcode::bit_xor) {
+                jit_push_val(st, static_cast<std::int32_t>(static_cast<std::uint32_t>(static_cast<std::int64_t>(a)) ^
+                                                            static_cast<std::uint32_t>(static_cast<std::int64_t>(b))));
+            } else if (op == Opcode::shl) {
+                const auto shift = static_cast<unsigned>(static_cast<std::int64_t>(b)) & 31U;
+                jit_push_val(st, static_cast<std::int32_t>(static_cast<std::uint32_t>(static_cast<std::int64_t>(a)) << shift));
+            } else if (op == Opcode::shr) {
+                const auto shift = static_cast<unsigned>(static_cast<std::int64_t>(b)) & 31U;
+                jit_push_val(st, static_cast<std::int32_t>(static_cast<std::int32_t>(static_cast<std::int64_t>(a)) >> shift));
+            }
+        } catch (...) {
+            st->had_error = 1;
+        }
+    }
+    static void jit_unop(DsiJitState *st, std::uint32_t instr_idx) noexcept {
+        try {
+            const auto &ins = st->program->instructions[instr_idx];
+            const Value v = jit_pop_val(st);
+            if (ins.opcode() == Opcode::neg) {
+                jit_push_val(st, v.is_int32() ? Value(-v.as_int32()) : Value(-value_number(v)));
+            } else {
+                if (ins.type1 == DataType::boolean)
+                    jit_push_val(st, !(value_number(v) > 0.5));
+                else
+                    jit_push_val(st, static_cast<std::int32_t>(~jit_as_int(v)));
+            }
+        } catch (...) {
+            st->had_error = 1;
+        }
+    }
+    static void jit_conv(DsiJitState *st, std::uint32_t instr_idx) noexcept {
+        try {
+            const auto &ins = st->program->instructions[instr_idx];
+            const Value v = jit_pop_val(st);
+            if (ins.type2() == DataType::int32)
+                jit_push_val(st, static_cast<std::int32_t>(jit_as_int(v)));
+            else if (ins.type2() == DataType::real)
+                jit_push_val(st, value_number(v));
+            else if (ins.type2() == DataType::boolean)
+                jit_push_val(st, value_truthy(v));
             else
-                jit_push_val(st, static_cast<std::int32_t>(~jit_as_int(v)));
+                jit_push_val(st, v);
+        } catch (...) {
+            st->had_error = 1;
         }
     }
-    static void jit_conv(DsiJitState *st, std::uint32_t instr_idx) {
-        const auto &ins = st->program->instructions[instr_idx];
-        const Value v = jit_pop_val(st);
-        if (ins.type2() == DataType::int32)
-            jit_push_val(st, static_cast<std::int32_t>(jit_as_int(v)));
-        else if (ins.type2() == DataType::real)
-            jit_push_val(st, value_number(v));
-        else if (ins.type2() == DataType::boolean)
-            jit_push_val(st, value_truthy(v));
-        else
-            jit_push_val(st, v);
-    }
-    static void jit_call(DsiJitState *st, std::uint32_t instr_idx) {
+    static void jit_call(DsiJitState *st, std::uint32_t instr_idx) noexcept {
         auto *impl = static_cast<Impl *>(st->impl);
         const auto &ins = st->program->instructions[instr_idx];
         const auto count = static_cast<std::size_t>(ins.word & 0xffff);
-        const auto &self = *static_cast<const InstancePtr *>(st->self);
-        const auto &other = *static_cast<const InstancePtr *>(st->other);
-        const auto &struct_self = *static_cast<const StructPtr *>(st->struct_self);
-        std::array<Value, 16> fast_args;
-        std::vector<Value> big_args;
-        std::span<Value> args_span;
-        if (count <= fast_args.size()) {
-            for (std::size_t i = 0; i < count; ++i)
-                fast_args[i] = jit_pop_val(st);
-            args_span = std::span<Value>(fast_args.data(), count);
-        } else {
-            big_args.reserve(count);
-            for (std::size_t i = 0; i < count; ++i)
-                big_args.push_back(jit_pop_val(st));
-            args_span = big_args;
-        }
         const auto *meta = static_cast<const ProgramExecMeta *>(st->exec_meta);
-        Value result;
-        if (meta) {
-            const auto &ct = meta->call_targets[instr_idx];
-            if (ct.script_code >= 0) {
-                result = impl->execute(ct.script_code, self, args_span, other, struct_self);
-                jit_push_val(st, std::move(result));
-                return;
-            }
-            if (ct.builtin != FastBuiltin::none && !impl->profile_tick_timing) {
-                result = impl->call_fast_builtin(ct.builtin, args_span, self);
-                jit_push_val(st, std::move(result));
-                return;
+        if (meta && !impl->profile_tick_timing) {
+            const auto fb = meta->call_targets[instr_idx].builtin;
+            if (fb != FastBuiltin::none && st->sp - count >= st->sp_base) {
+                auto raw_num = [](std::uint64_t b, double &out) noexcept -> bool {
+                    if ((b & 0xFFFFFFFF00000000ULL) == 0xFFF8000100000000ULL) {
+                        out = static_cast<double>(static_cast<std::int32_t>(static_cast<std::uint32_t>(b)));
+                        return true;
+                    }
+                    if ((b & Value::kNanBoxPrefix) != Value::kNanBoxPrefix) {
+                        out = regml::bit_cast<double>(b);
+                        return true;
+                    }
+                    if (b == Value::kImmTrue) {
+                        out = 1.0;
+                        return true;
+                    }
+                    if (b == Value::kImmFalse) {
+                        out = 0.0;
+                        return true;
+                    }
+                    return false;
+                };
+                if (count == 1) {
+                    const std::uint64_t b0 = st->sp[-1];
+                    if (fb == FastBuiltin::round || fb == FastBuiltin::floor || fb == FastBuiltin::ceil) {
+                        if ((b0 & 0xFFFFFFFF00000000ULL) == 0xFFF8000100000000ULL)
+                            return;
+                        if ((b0 & Value::kNanBoxPrefix) != Value::kNanBoxPrefix) {
+                            const double d = regml::bit_cast<double>(b0);
+                            const double r = fb == FastBuiltin::round   ? std::nearbyint(d)
+                                             : fb == FastBuiltin::floor ? std::floor(d)
+                                                                        : std::ceil(d);
+                            st->sp[-1] = Value(r).raw_bits();
+                            return;
+                        }
+                    } else if (fb == FastBuiltin::draw_set_font) {
+                        double d = 0.0;
+                        if (raw_num(b0, d)) {
+                            impl->draw_font = static_cast<int>(d);
+                            st->sp[-1] = Value::kImmMonostate;
+                            return;
+                        }
+                    } else if (fb == FastBuiltin::draw_set_color && impl->surface_target == 0) {
+                        double d = 0.0;
+                        if (raw_num(b0, d)) {
+                            const auto next_color = static_cast<unsigned>(d);
+                            if (impl->draw_color != next_color) {
+                                impl->draw_color = next_color;
+                                impl->canvas.color(next_color);
+                            }
+                            st->sp[-1] = Value::kImmMonostate;
+                            return;
+                        }
+                    } else if (fb == FastBuiltin::draw_set_alpha && impl->surface_target == 0) {
+                        double d = 0.0;
+                        if (raw_num(b0, d)) {
+                            if (impl->draw_alpha != d) {
+                                impl->draw_alpha = d;
+                                impl->canvas.alpha(d);
+                            }
+                            st->sp[-1] = Value::kImmMonostate;
+                            return;
+                        }
+                    }
+                } else if (fb == FastBuiltin::string_char_at && count == 2) {
+                    const auto &v0 = *reinterpret_cast<const Value *>(&st->sp[-1]);
+                    double d_at = 0.0;
+                    if (value_is_string(v0) && raw_num(st->sp[-2], d_at)) {
+                        const auto str = value_string_view(v0);
+                        const int at = std::max(0, static_cast<int>(d_at) - 1);
+                        std::uint64_t res_bits = 0;
+                        if (static_cast<std::size_t>(at) >= str.size()) {
+                            res_bits = Value(PackageString{std::string_view{}}).raw_bits();
+                        } else {
+                            const unsigned char ch = static_cast<unsigned char>(str[static_cast<std::size_t>(at)]);
+                            if (ch < 128) {
+                                static constexpr std::array<char, 128> kAscii = [] {
+                                    std::array<char, 128> table{};
+                                    for (std::size_t i = 0; i < 128; ++i)
+                                        table[i] = static_cast<char>(i);
+                                    return table;
+                                }();
+                                res_bits = Value(PackageString{std::string_view(&kAscii[ch], 1)}).raw_bits();
+                            } else {
+                                Value res(std::string(1, static_cast<char>(ch)));
+                                res_bits = res.raw_bits();
+                                Value::retain_raw_bits(res_bits);
+                            }
+                        }
+                        Value::release_raw_bits(st->sp[-1]);
+                        st->sp[-2] = res_bits;
+                        --st->sp;
+                        return;
+                    }
+                } else if (fb == FastBuiltin::draw_text_transformed_color && count == 11 &&
+                           impl->surface_target == 0) {
+                    const auto &vtext = *reinterpret_cast<const Value *>(&st->sp[-3]);
+                    double x, y, sx, sy, ang, c0, c1, c2, c3, alpha;
+                    if (value_is_string(vtext) && raw_num(st->sp[-1], x) && raw_num(st->sp[-2], y) &&
+                        raw_num(st->sp[-4], sx) && raw_num(st->sp[-5], sy) && raw_num(st->sp[-6], ang) &&
+                        raw_num(st->sp[-7], c0) && raw_num(st->sp[-8], c1) && raw_num(st->sp[-9], c2) &&
+                        raw_num(st->sp[-10], c3) && raw_num(st->sp[-11], alpha)) {
+                        const unsigned u0 = static_cast<unsigned>(c0);
+                        const unsigned u1 = static_cast<unsigned>(c1);
+                        const unsigned u2 = static_cast<unsigned>(c2);
+                        const unsigned u3 = static_cast<unsigned>(c3);
+                        const unsigned r = (((u0 >> 16) & 255U) + ((u1 >> 16) & 255U) + ((u2 >> 16) & 255U) +
+                                            ((u3 >> 16) & 255U)) >>
+                                           2;
+                        const unsigned g =
+                            (((u0 >> 8) & 255U) + ((u1 >> 8) & 255U) + ((u2 >> 8) & 255U) + ((u3 >> 8) & 255U)) >> 2;
+                        const unsigned b = ((u0 & 255U) + (u1 & 255U) + (u2 & 255U) + (u3 & 255U)) >> 2;
+                        const unsigned color = (r << 16) | (g << 8) | b;
+                        impl->assets.draw_text(impl->canvas, impl->draw_font, x, y, value_string_view(vtext),
+                                               color, alpha, impl->halign, impl->valign, sx, sy, ang);
+                        Value::release_raw_bits(st->sp[-3]);
+                        st->sp -= 10;
+                        st->sp[-1] = Value::kImmMonostate;
+                        return;
+                    }
+                }
             }
         }
-        const auto &name = impl->linked.functions.at(static_cast<std::size_t>(ins.symbol_id)).name;
-        result = impl->call(name, args_span, self, other, struct_self);
-        jit_push_val(st, std::move(result));
+        try {
+            const auto &self = *static_cast<const InstancePtr *>(st->self);
+            const auto &other = *static_cast<const InstancePtr *>(st->other);
+            const auto &struct_self = *static_cast<const StructPtr *>(st->struct_self);
+            auto dispatch_call = [&](std::span<const Value> args_span) -> Value {
+                if (meta) {
+                    const auto &ct = meta->call_targets[instr_idx];
+                    if (ct.script_code >= 0)
+                        return impl->execute(ct.script_code, self, args_span, other, struct_self);
+                    if (ct.builtin != FastBuiltin::none && !impl->profile_tick_timing)
+                        return impl->call_fast_builtin(ct.builtin, args_span, self);
+                }
+                const auto &name = impl->linked.functions.at(static_cast<std::size_t>(ins.symbol_id)).name;
+                return impl->call(name, args_span, self, other, struct_self);
+            };
+            if (count == 0) {
+                jit_push_val(st, dispatch_call({}));
+            } else if (count == 1) {
+                Value arg0 = jit_pop_val(st);
+                jit_push_val(st, dispatch_call(std::span<const Value>(&arg0, 1)));
+            } else if (count <= 16) {
+                if (st->sp - count < st->sp_base) {
+                    st->had_error = 1;
+                    return;
+                }
+                alignas(Value) std::uint64_t raw_args[16];
+                for (std::size_t i = 0; i < count; ++i)
+                    raw_args[i] = *(--st->sp);
+                struct RawArgsGuard {
+                    std::uint64_t *buf;
+                    std::size_t n;
+                    ~RawArgsGuard() {
+                        for (std::size_t i = 0; i < n; ++i)
+                            Value::release_raw_bits(buf[i]);
+                    }
+                } args_guard{raw_args, count};
+                jit_push_val(st, dispatch_call(std::span<const Value>(
+                                     reinterpret_cast<const Value *>(raw_args), count)));
+            } else {
+                std::vector<Value> big_args;
+                big_args.reserve(count);
+                for (std::size_t i = 0; i < count; ++i)
+                    big_args.push_back(jit_pop_val(st));
+                jit_push_val(st, dispatch_call(big_args));
+            }
+        } catch (...) {
+            st->had_error = 1;
+        }
     }
 #endif
     Value execute(int code,
@@ -4038,7 +4563,9 @@ struct GameSession::Impl {
             ~Guard() {
                 --depth;
 #if REGML_DSI
-                if (linked.lazy_programs && linked.decoded_program_bytes > 256 * 1024)
+                if (linked.lazy_programs &&
+                    ((depth == 0 && linked.decoded_program_bytes > 256 * 1024) ||
+                     linked.decoded_program_bytes > 512 * 1024))
                     linked.release_programs(std::span<const std::size_t>(active_programs.data(), depth));
 #else
                 if (depth == 0)
@@ -4511,13 +5038,43 @@ struct GameSession::Impl {
             stack_types.push_back(type.value_or(current_stack_type));
         };
         std::size_t executed_in_code = 0;
+        struct HottestGuard {
+            Impl &impl;
+            int code;
+            std::size_t insns;
+            bool active;
+            std::uint16_t start;
+            ~HottestGuard() {
+                if (!active)
+                    return;
+#if REGML_DSI
+                const double ms = static_cast<double>(static_cast<std::uint16_t>(TIMER0_DATA - start)) *
+                                  (1000.0 / (static_cast<double>(BUS_CLOCK) / 1024.0));
+#else
+                const double ms = 0.0;
+#endif
+                if (ms > impl.hottest_draw_ms) {
+                    impl.hottest_draw_ms = ms;
+                    impl.hottest_draw_code = code;
+                    impl.hottest_draw_insns = insns;
+                }
+            }
+        } hottest_guard{
+            *this, code, streamed ? 0 : program.instructions.size(),
+            profile_tick_timing && !event_stack.empty() && event_stack.back().type == 8,
+#if REGML_DSI
+            profile_tick_timing ? TIMER0_DATA : static_cast<std::uint16_t>(0)
+#else
+            0
+#endif
+        };
         struct InstructionCountGuard {
             std::size_t &total;
             std::size_t &executed;
             ~InstructionCountGuard() { total += executed; }
         } instruction_count_guard{instruction_count, executed_in_code};
 #if REGML_DSI
-        if (!streamed && instruction_index == 0) {
+        if (!streamed) {
             static const DsiJitHelpers kJitHelpers = {
                 &Impl::jit_var_read,
                 &Impl::jit_var_write,
@@ -4530,20 +5087,7 @@ struct GameSession::Impl {
                 &Impl::jit_retain_u32,
                 &Impl::jit_release_u32,
             };
-            static int jit_try_count = 0;
-            if (jit_try_count < 8) {
-                ++jit_try_count;
-                std::printf("JIT try code=%d n=%zu\n", code, program.instructions.size());
-                std::fflush(stdout);
-                for (int v = 0; v < 90; ++v)
-                    swiWaitForVBlank();
-            }
-            if (const auto jit_fn = dsi_jit_compile(code, program, kJitHelpers)) {
-                static int jit_dbg_count = 0;
-                if (jit_dbg_count < 8) {
-                    std::printf("JIT enter code=%d fn=%p\n", code, reinterpret_cast<const void *>(jit_fn));
-                    std::fflush(stdout);
-                }
+            if (const auto jit_fn = dsi_jit_compile(code, program, instruction_index, kJitHelpers)) {
                 if (scratch.jit_stack.size() < 512)
                     scratch.jit_stack.resize(512);
                 DsiJitState st;
@@ -4559,12 +5103,17 @@ struct GameSession::Impl {
                 st.exec_meta = exec_meta;
                 st.var_gen = variable_cache_generation;
                 st.code = code;
+                st.arg_count = static_cast<std::uint32_t>(arguments.size());
+                st.helpers = &kJitHelpers;
+                st.var_cache = scratch.variable_cache.data();
+                st.locals_ptr = &scratch.locals;
+                st.globals_ptr = &globals;
+                st.self_vars_ptr = (!struct_self && self) ? &self->vars : nullptr;
+                st.shared_gen = shared_cache_generation;
+                st.engine_size = static_cast<std::uint32_t>(engine.size());
+                static_assert(sizeof(VmScratch::VariableCacheEntry) == 20,
+                              "VariableCacheEntry layout must match jit_arm.cpp");
                 const int ok = jit_fn(&st);
-                if (jit_dbg_count < 3) {
-                    ++jit_dbg_count;
-                    std::printf("JIT exit code=%d ok=%d err=%lu\n", code, ok, static_cast<unsigned long>(st.had_error));
-                    std::fflush(stdout);
-                }
                 for (auto *p = st.sp_base; p < st.sp; ++p)
                     Value::release_raw_bits(*p);
                 if (ok && !st.had_error)
@@ -5925,13 +6474,13 @@ struct GameSession::Impl {
                 return *bv ? 1.0 : 0.0;
             return value_number(arg);
         };
-        auto text_view = [&](std::size_t i, std::string &storage) -> std::string_view {
+        auto with_text = [&](std::size_t i, auto &&fn) -> decltype(auto) {
             if (i >= args.size())
                 throw Error(ErrorKind::vm, "missing built-in argument");
             if (value_is_string(args[i]))
-                return value_string_view(args[i]);
-            storage = value_text(args[i]);
-            return storage;
+                return fn(value_string_view(args[i]));
+            std::string storage = value_text(args[i]);
+            return fn(std::string_view(storage));
         };
         auto fast_canvas = [&]() -> Canvas & {
             if (surface_target == 0)
@@ -5957,23 +6506,30 @@ struct GameSession::Impl {
             return ((channels[0] / count) << 16) | ((channels[1] / count) << 8) | (channels[2] / count);
         };
         switch (id) {
-        case FastBuiltin::draw_text: {
-            std::string storage;
-            assets.draw_text(fast_canvas(), draw_font, n(0), n(1), text_view(2, storage), draw_color,
-                             draw_alpha, halign, valign);
+        case FastBuiltin::draw_text:
+            with_text(2, [&](std::string_view sv) {
+                assets.draw_text(fast_canvas(), draw_font, n(0), n(1), sv, draw_color, draw_alpha, halign, valign);
+            });
             return std::monostate{};
-        }
         case FastBuiltin::draw_text_color: {
             const unsigned color = static_cast<unsigned>((n(3) + n(4) + n(5) + n(6)) / 4);
-            std::string storage;
-            assets.draw_text(fast_canvas(), draw_font, n(0), n(1), text_view(2, storage), color, n(7),
-                             halign, valign);
+            with_text(2, [&](std::string_view sv) {
+                assets.draw_text(fast_canvas(), draw_font, n(0), n(1), sv, color, n(7), halign, valign);
+            });
             return std::monostate{};
         }
-        case FastBuiltin::draw_text_transformed: {
-            std::string storage;
-            assets.draw_text(fast_canvas(), draw_font, n(0), n(1), text_view(2, storage), draw_color,
-                             draw_alpha, halign, valign, n(3), n(4), n(5));
+        case FastBuiltin::draw_text_transformed:
+            with_text(2, [&](std::string_view sv) {
+                assets.draw_text(fast_canvas(), draw_font, n(0), n(1), sv, draw_color, draw_alpha, halign, valign,
+                                 n(3), n(4), n(5));
+            });
+            return std::monostate{};
+        case FastBuiltin::draw_text_transformed_color: {
+            const unsigned color = avg_colors(6, 4);
+            with_text(2, [&](std::string_view sv) {
+                assets.draw_text(fast_canvas(), draw_font, n(0), n(1), sv, color, n(10), halign, valign, n(3),
+                                 n(4), n(5));
+            });
             return std::monostate{};
         }
         case FastBuiltin::draw_sprite: {
@@ -6026,39 +6582,57 @@ struct GameSession::Impl {
             fast_canvas().color(draw_color);
             assets.rectangle(fast_canvas(), n(0), n(1), n(2), n(3), n(8) != 0);
             return std::monostate{};
-        case FastBuiltin::string_char_at: {
-            std::string tmp;
-            const auto str = text_view(0, tmp);
-            const int at = std::max(0, static_cast<int>(n(1)) - 1);
-            if (at < 0 || static_cast<std::size_t>(at) >= str.size())
-                return PackageString{std::string_view{}};
-            const unsigned char ch = static_cast<unsigned char>(str[static_cast<std::size_t>(at)]);
-            if (ch < 128) {
-                static constexpr std::array<char, 128> kAscii = [] {
-                    std::array<char, 128> table{};
-                    for (std::size_t i = 0; i < 128; ++i)
-                        table[i] = static_cast<char>(i);
-                    return table;
-                }();
-                return PackageString{std::string_view(&kAscii[ch], 1)};
-            }
-            return std::string(1, static_cast<char>(ch));
-        }
-        case FastBuiltin::string_length: {
-            std::string tmp;
-            return static_cast<double>(text_view(0, tmp).size());
-        }
-        case FastBuiltin::string_width: {
-            std::string tmp;
-            return assets.text_width(draw_font, text_view(0, tmp));
-        }
+        case FastBuiltin::string_char_at:
+            return with_text(0, [&](std::string_view str) -> Value {
+                const int at = std::max(0, static_cast<int>(n(1)) - 1);
+                if (at < 0 || static_cast<std::size_t>(at) >= str.size())
+                    return PackageString{std::string_view{}};
+                const unsigned char ch = static_cast<unsigned char>(str[static_cast<std::size_t>(at)]);
+                if (ch < 128) {
+                    static constexpr std::array<char, 128> kAscii = [] {
+                        std::array<char, 128> table{};
+                        for (std::size_t i = 0; i < 128; ++i)
+                            table[i] = static_cast<char>(i);
+                        return table;
+                    }();
+                    return PackageString{std::string_view(&kAscii[ch], 1)};
+                }
+                return std::string(1, static_cast<char>(ch));
+            });
+        case FastBuiltin::string_copy:
+            return with_text(0, [&](std::string_view s) -> Value {
+                const int start = std::max(0, static_cast<int>(n(1)) - 1);
+                const int count = std::max(0, static_cast<int>(n(2)));
+                if (static_cast<std::size_t>(start) >= s.size() || count == 0)
+                    return PackageString{std::string_view{}};
+                const auto slice = s.substr(static_cast<std::size_t>(start), static_cast<std::size_t>(count));
+                if (value_holds<PackageString>(args[0]))
+                    return PackageString{slice};
+                return std::string(slice);
+            });
+        case FastBuiltin::string_pos:
+            return with_text(0, [&](std::string_view needle) -> Value {
+                if (needle.empty())
+                    return std::int32_t{0};
+                return with_text(1, [&](std::string_view haystack) -> Value {
+                    const auto found = haystack.find(needle);
+                    return static_cast<std::int32_t>(found == std::string_view::npos ? 0 : found + 1);
+                });
+            });
+        case FastBuiltin::string_length:
+            return with_text(0, [](std::string_view str) -> Value {
+                return static_cast<double>(str.size());
+            });
+        case FastBuiltin::string_width:
+            return with_text(0, [&](std::string_view str) -> Value {
+                return assets.text_width(draw_font, str);
+            });
         case FastBuiltin::string_height:
             return assets.text_height(draw_font);
-        case FastBuiltin::ord: {
-            std::string tmp;
-            const auto str = text_view(0, tmp);
-            return static_cast<std::int32_t>(str.empty() ? 0 : static_cast<unsigned char>(str[0]));
-        }
+        case FastBuiltin::ord:
+            return with_text(0, [](std::string_view str) -> Value {
+                return static_cast<std::int32_t>(str.empty() ? 0 : static_cast<unsigned char>(str[0]));
+            });
         case FastBuiltin::chr:
             return std::string(1, static_cast<char>(static_cast<int>(n(0))));
         case FastBuiltin::round:

@@ -13,6 +13,7 @@
 #include "platform/wii/renderer.hpp"
 #elif REGML_DSI
 #include "platform/dsi/gpu.hpp"
+#include "platform/dsi/jit_arm.hpp"
 #include "platform/dsi/renderer.hpp"
 #include <nds.h>
 #endif
@@ -1346,6 +1347,8 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
             auto present_end = Clock::time_point{};
             try {
 #if REGML_DSI
+                if (session.frames() == 118)
+                    session.profile_tick(true);
                 const std::uint16_t dsi_t0 = TIMER0_DATA;
 #endif
                 window.tick_game(session, replay.empty() ? nullptr : &replay_keys,
@@ -1399,6 +1402,17 @@ PlayReport play_game(const std::filesystem::path &package, const PlayOptions &op
                     const double avg_pres_ms = static_cast<double>(dsi_pres_accum) * inv_frames_ms;
                     std::printf("F%zu: %.1ffps t=%.1f p=%.1f d=%zu\n",
                                 fnum, fps, avg_tick_ms, avg_pres_ms, regml::dsi_gpu_frame_draw_calls());
+                    if (fnum == 120) {
+                        const auto tp = session.take_tick_profile();
+                        session.profile_tick(false);
+                        std::printf("JIT=%zuKB s3184=%d hc=%d(st=%d,%.1fms) D=%.1f\n",
+                                    regml::dsi_jit_used_bytes() / 1024,
+                                    regml::dsi_jit_status(3184),
+                                    tp.hottest_draw_code,
+                                    regml::dsi_jit_status(tp.hottest_draw_code),
+                                    tp.hottest_draw_ms,
+                                    tp.draw_ms);
+                    }
                     std::fflush(stdout);
                     dsi_tick_accum = 0;
                     dsi_pres_accum = 0;

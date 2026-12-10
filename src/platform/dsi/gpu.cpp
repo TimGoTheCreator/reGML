@@ -1069,6 +1069,84 @@ void dsi_gpu_preload_font_rgb5a1(std::span<const std::uint16_t> pixels,
     s_tex_vram_bytes += tex_bytes;
 }
 
+DsiTexHandle dsi_gpu_resolve_cached_image(std::uint64_t key) {
+    CachedTexture *tex = lookup_cached_tex(key);
+    if (!tex) {
+        return {};
+    }
+    touch_lru(*tex);
+    return {tex->gl_id, tex->used_w, tex->used_h};
+}
+
+void dsi_gpu_draw_sub_quad_fixed(int gl_id,
+                                 std::int32_t x_q8,
+                                 std::int32_t y_q8,
+                                 std::int32_t w_q8,
+                                 std::int32_t h_q8,
+                                 std::int16_t s0_q4,
+                                 std::int16_t t0_q4,
+                                 std::int16_t s1_q4,
+                                 std::int16_t t1_q4,
+                                 unsigned tint,
+                                 std::uint8_t alpha8) noexcept {
+    if (gl_id <= 0 || w_q8 == 0 || h_q8 == 0 || (s_blend_enabled && alpha8 == 0)) {
+        return;
+    }
+    const std::int32_t x2_q8 = x_q8 + w_q8;
+    const std::int32_t y2_q8 = y_q8 + h_q8;
+    const std::int32_t vw_q8 = s_viewport_w << 8;
+    const std::int32_t vh_q8 = s_viewport_h << 8;
+    const std::int32_t min_x = (w_q8 >= 0) ? x_q8 : x2_q8;
+    const std::int32_t max_x = (w_q8 >= 0) ? x2_q8 : x_q8;
+    const std::int32_t min_y = (h_q8 >= 0) ? y_q8 : y2_q8;
+    const std::int32_t max_y = (h_q8 >= 0) ? y2_q8 : y_q8;
+    if (max_x <= 0 || min_x >= vw_q8 || max_y <= 0 || min_y >= vh_q8) {
+        return;
+    }
+    ensure_hw_initialized();
+    const std::uint32_t alpha5 = (static_cast<std::uint32_t>(alpha8) * 31u + 127u) / 255u;
+    const std::uint32_t color_key = tint & 0xFFFFFFu;
+    const std::uint32_t fmt =
+        (s_blend_enabled && alpha5 < 31u)
+            ? (POLY_ALPHA(alpha5) | POLY_CULL_NONE |
+               POLY_ID([&]() { const std::uint32_t id = s_poly_id; s_poly_id = (s_poly_id >= 62u) ? 1u : (s_poly_id + 1u); return id; }()))
+            : (POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(0));
+    if (s_bound_gl_id != gl_id) {
+        s_bound_gl_id = gl_id;
+        glBindTexture(0, gl_id);
+    }
+    if (s_bound_poly_fmt != fmt) {
+        s_bound_poly_fmt = fmt;
+        glPolyFmt(fmt);
+    }
+    if (s_bound_color != color_key) {
+        s_bound_color = color_key;
+        const std::uint8_t r = static_cast<std::uint8_t>((tint >> 16) & 0xFFu);
+        const std::uint8_t g = static_cast<std::uint8_t>((tint >> 8) & 0xFFu);
+        const std::uint8_t b = static_cast<std::uint8_t>(tint & 0xFFu);
+        glColor3b(r, g, b);
+    }
+    // 24.8 fixed-point pixels -> v16 (1 pixel = 32 v16 units): x_v16 = x_q8 >> 3
+    const v16 z = next_depth();
+    const v16 vx0 = static_cast<v16>(std::clamp<std::int32_t>(x_q8 >> 3, -32768, 32767));
+    const v16 vy0 = static_cast<v16>(std::clamp<std::int32_t>(y_q8 >> 3, -32768, 32767));
+    const v16 vx1 = static_cast<v16>(std::clamp<std::int32_t>(x2_q8 >> 3, -32768, 32767));
+    const v16 vy1 = static_cast<v16>(std::clamp<std::int32_t>(y2_q8 >> 3, -32768, 32767));
+    glBegin(GL_QUAD);
+    glTexCoord2t16(s0_q4, t0_q4);
+    glVertex3v16(vx0, vy0, z);
+    glTexCoord2t16(s1_q4, t0_q4);
+    glVertex3v16(vx1, vy0, z);
+    glTexCoord2t16(s1_q4, t1_q4);
+    glVertex3v16(vx1, vy1, z);
+    glTexCoord2t16(s0_q4, t1_q4);
+    glVertex3v16(vx0, vy1, z);
+    glEnd();
+    ++s_frame_draw_calls;
+    ++s_flush_draw_calls;
+    s_last_texture_id = static_cast<std::uint32_t>(gl_id);
+}
+
 bool dsi_gpu_cached_image(int width,
                           int height,
                           double x,

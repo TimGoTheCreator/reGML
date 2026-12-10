@@ -17,6 +17,25 @@ void dsi_gpu_box_batch_begin();
 void dsi_gpu_box_batch_end();
 void dsi_gpu_triangle(double x1, double y1, double x2, double y2, double x3, double y3, std::uint32_t rgba);
 
+struct DsiTexHandle {
+    int gl_id = -1;
+    int used_w = 0;
+    int used_h = 0;
+};
+
+DsiTexHandle dsi_gpu_resolve_cached_image(std::uint64_t key);
+void dsi_gpu_draw_sub_quad_fixed(int gl_id,
+                                 std::int32_t x_q8,
+                                 std::int32_t y_q8,
+                                 std::int32_t w_q8,
+                                 std::int32_t h_q8,
+                                 std::int16_t s0_q4,
+                                 std::int16_t t0_q4,
+                                 std::int16_t s1_q4,
+                                 std::int16_t t1_q4,
+                                 unsigned tint,
+                                 std::uint8_t alpha8) noexcept;
+
 bool dsi_gpu_cached_image(int width,
                           int height,
                           double x,
