@@ -24,7 +24,7 @@ constexpr v16 kMinDepthV16 = -3686; // -0.90 in 4.12
 constexpr v16 kMaxDepthV16 = 3686;  // +0.90 in 4.12
 
 constexpr std::size_t kMaxTexVramBytes = 352 * 1024;
-constexpr std::size_t kMaxSingleTexBytes = 128 * 1024;
+constexpr std::size_t kMaxSingleTexBytes = 64 * 1024;
 constexpr std::size_t kMaxCachedTextures = 512;
 
 struct CachedTexture {
@@ -316,10 +316,14 @@ bool upload_rgb5a1_texture(std::span<const std::uint32_t> pixels,
     int tex_h = next_pow2_clamped(height, 8, 512);
     while (static_cast<std::size_t>(tex_w) * static_cast<std::size_t>(tex_h) * sizeof(std::uint16_t) > kMaxSingleTexBytes &&
            (tex_w > 8 || tex_h > 8)) {
-        if (tex_w >= tex_h && tex_w > 8) {
+        if (static_cast<std::uint64_t>(tex_w) * static_cast<std::uint64_t>(height) >=
+                static_cast<std::uint64_t>(tex_h) * static_cast<std::uint64_t>(width) &&
+            tex_w > 8) {
             tex_w >>= 1;
         } else if (tex_h > 8) {
             tex_h >>= 1;
+        } else {
+            tex_w >>= 1;
         }
     }
 
@@ -412,7 +416,7 @@ bool upload_rgb5a1_texture(std::span<const std::uint32_t> pixels,
             out_bytes = tex_bytes;
             return true;
         }
-        if (tex_bytes <= 128 * 1024 || (tex_w <= 8 && tex_h <= 8)) {
+        if (tex_bytes <= 64 * 1024 || (tex_w <= 8 && tex_h <= 8)) {
             break;
         }
         if (tex_w >= tex_h && tex_w > 8) {
@@ -902,10 +906,14 @@ void dsi_gpu_preload_rgb5a1(std::span<const std::uint16_t> pixels,
     int tex_h = next_pow2_clamped(height, 8, 512);
     while (static_cast<std::size_t>(tex_w) * static_cast<std::size_t>(tex_h) * sizeof(std::uint16_t) > kMaxSingleTexBytes &&
            (tex_w > 8 || tex_h > 8)) {
-        if (tex_w >= tex_h && tex_w > 8) {
+        if (static_cast<std::uint64_t>(tex_w) * static_cast<std::uint64_t>(height) >=
+                static_cast<std::uint64_t>(tex_h) * static_cast<std::uint64_t>(width) &&
+            tex_w > 8) {
             tex_w >>= 1;
         } else if (tex_h > 8) {
             tex_h >>= 1;
+        } else {
+            tex_w >>= 1;
         }
     }
 

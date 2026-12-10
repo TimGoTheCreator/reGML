@@ -1156,7 +1156,11 @@ struct GameSession::Impl {
         std::vector<std::uint32_t> branch_targets;
         std::vector<ProgramCallTarget> call_targets;
     };
+#if REGML_DSI
+    std::array<ProgramExecMeta, 16> program_exec_meta{};
+#else
     std::array<ProgramExecMeta, 64> program_exec_meta{};
+#endif
     [[nodiscard]] static FastBuiltin resolve_fast_builtin(std::string_view name) noexcept {
         if (name.empty())
             return FastBuiltin::none;
@@ -1247,14 +1251,15 @@ struct GameSession::Impl {
         const auto n = program.instructions.size();
         if (code < 0 || n == 0 || n > 4096)
             return nullptr;
-        auto &direct = program_exec_meta[static_cast<std::size_t>(code) & 63U];
+        constexpr std::size_t kExecMetaMask = program_exec_meta.size() - 1U;
+        auto &direct = program_exec_meta[static_cast<std::size_t>(code) & kExecMetaMask];
         if (direct.code == code && direct.instruction_count == n && direct.stack_types.size() == n) {
             direct.last_used_frame = frame;
             return &direct;
         }
-        std::size_t lru_idx = static_cast<std::size_t>(code) & 63U;
+        std::size_t lru_idx = static_cast<std::size_t>(code) & kExecMetaMask;
         if (direct.code < 0) {
-            lru_idx = static_cast<std::size_t>(code) & 63U;
+            lru_idx = static_cast<std::size_t>(code) & kExecMetaMask;
         } else {
             std::size_t oldest_frame = std::numeric_limits<std::size_t>::max();
             for (std::size_t i = 0; i < program_exec_meta.size(); ++i) {
@@ -3527,8 +3532,14 @@ struct GameSession::Impl {
 #endif
         if (id < 0 || static_cast<std::size_t>(id) >= rooms.size())
             throw Error(ErrorKind::vm, "room ID out of range");
-        if (depth == 0)
+        if (depth == 0) {
+#if REGML_DSI
+            if (linked.lazy_programs && linked.decoded_program_bytes > 128 * 1024)
+                linked.release_programs();
+#else
             linked.release_programs();
+#endif
+        }
         tick_instances.assign(instances.begin(), instances.end());
         const auto &previous = tick_instances;
         for (auto &i : previous)
@@ -4564,8 +4575,8 @@ struct GameSession::Impl {
                 --depth;
 #if REGML_DSI
                 if (linked.lazy_programs &&
-                    ((depth == 0 && linked.decoded_program_bytes > 256 * 1024) ||
-                     linked.decoded_program_bytes > 512 * 1024))
+                    ((depth == 0 && linked.decoded_program_bytes > 128 * 1024) ||
+                     linked.decoded_program_bytes > 256 * 1024))
                     linked.release_programs(std::span<const std::size_t>(active_programs.data(), depth));
 #else
                 if (depth == 0)
@@ -5154,7 +5165,7 @@ struct GameSession::Impl {
                         " code=" + std::string(package.code_name(static_cast<std::size_t>(code))) +
                         " pc=" + std::to_string(pc) + " opcode=" + std::string(opcode_name(opcode)));
 #endif
-                current_stack_type = exec_meta ? exec_meta->stack_types[instruction_index] : compute_stack_type(ins);
+                current_stack_type = (exec_meta && exec_meta->code == code) ? exec_meta->stack_types[instruction_index] : compute_stack_type(ins);
                 std::size_t next = pc + ins.size;
                 auto variable = [&](bool writing, const Value &value = std::monostate{}) -> Value {
                     const auto id = static_cast<std::size_t>(ins.symbol_id);
@@ -5826,7 +5837,7 @@ struct GameSession::Impl {
                     for (std::size_t i = 0; i < count; ++i)
                         args.push_back(pop());
                     Value result;
-                    if (exec_meta) {
+                    if (exec_meta && exec_meta->code == code) {
                         const auto &ct = exec_meta->call_targets[instruction_index];
                         if (ct.script_code >= 0) {
                             result = execute(ct.script_code, self, args, other, struct_self);
@@ -5894,7 +5905,7 @@ struct GameSession::Impl {
                 case Opcode::exit:
                     return std::int32_t{0};
                 case Opcode::branch:
-                    if (exec_meta) {
+                    if (exec_meta && exec_meta->code == code) {
                         const auto t = exec_meta->branch_targets[instruction_index];
                         if (t != std::numeric_limits<std::uint32_t>::max()) {
                             pc = ins.branch_target_value();
@@ -5908,7 +5919,7 @@ struct GameSession::Impl {
                 case Opcode::branch_false: {
                     const bool condition = value_truthy(pop());
                     if (condition == (opcode == Opcode::branch_true)) {
-                        if (exec_meta) {
+                        if (exec_meta && exec_meta->code == code) {
                             const auto t = exec_meta->branch_targets[instruction_index];
                             if (t != std::numeric_limits<std::uint32_t>::max()) {
                                 pc = ins.branch_target_value();

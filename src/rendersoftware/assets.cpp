@@ -1321,7 +1321,9 @@ bool GameAssets::read_dsi_texpack_region_rgb5a1(int page_id,
                                                   int ry,
                                                   int rw,
                                                   int rh,
-                                                  std::vector<std::uint16_t> &out) {
+                                                  std::vector<std::uint16_t> &out,
+                                                  int *out_w,
+                                                  int *out_h) {
     if (dsi_texpack_path_.empty() || page_id < 0 ||
         static_cast<std::size_t>(page_id) >= dsi_texpack_pages_.size() || rw <= 0 || rh <= 0) {
         return false;
@@ -1341,13 +1343,68 @@ bool GameAssets::read_dsi_texpack_region_rgb5a1(int page_id,
         }
         s_texpack_file = std::fopen(dsi_texpack_path_.string().c_str(), "rb");
         if (s_texpack_file)
-            std::setvbuf(s_texpack_file, nullptr, _IONBF, 0);
+            std::setvbuf(s_texpack_file, nullptr, _IOFBF, 4096);
         s_cached_texpack_path = dsi_texpack_path_;
     }
     if (!s_texpack_file)
         return false;
     try {
-        out.resize(static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh));
+        const std::size_t full_elems = static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh);
+        if (out_w && out_h && full_elems > 32768U && !dsi_texpack_rects_.empty()) {
+            const auto key = std::make_tuple(static_cast<std::uint32_t>(page_id), static_cast<std::uint16_t>(rx),
+                                             static_cast<std::uint16_t>(ry), static_cast<std::uint16_t>(rw),
+                                             static_cast<std::uint16_t>(rh));
+            auto it = std::lower_bound(dsi_texpack_rects_.begin(), dsi_texpack_rects_.end(), key,
+                                       [](const DsiTexpackRect &a, const auto &k) {
+                                           return std::tie(a.page, a.rx, a.ry, a.rw, a.rh) < k;
+                                       });
+            if (it != dsi_texpack_rects_.end() &&
+                std::tie(it->page, it->rx, it->ry, it->rw, it->rh) == key) {
+                int tw = 8;
+                while (tw < rw && tw < 512) tw <<= 1;
+                int th = 8;
+                while (th < rh && th < 512) th <<= 1;
+                while (static_cast<std::size_t>(tw) * static_cast<std::size_t>(th) > 32768U &&
+                       (tw > 8 || th > 8)) {
+                    if (static_cast<std::uint64_t>(tw) * static_cast<std::uint64_t>(rh) >=
+                            static_cast<std::uint64_t>(th) * static_cast<std::uint64_t>(rw) &&
+                        tw > 8) {
+                        tw >>= 1;
+                    } else if (th > 8) {
+                        th >>= 1;
+                    } else {
+                        tw >>= 1;
+                    }
+                }
+                const int uw = std::min(rw, tw);
+                const int uh = std::min(rh, th);
+                out.resize(static_cast<std::size_t>(uw) * static_cast<std::size_t>(uh));
+                static std::vector<std::uint16_t> row_buf;
+                row_buf.resize(static_cast<std::size_t>(rw));
+                for (int dy = 0; dy < uh; ++dy) {
+                    const int sy = (uh != rh) ? (dy * rh / uh) : dy;
+                    const std::uint64_t row_off =
+                        it->data_offset + static_cast<std::uint64_t>(sy) * static_cast<std::uint64_t>(rw) * 2ULL;
+                    if (std::fseek(s_texpack_file, static_cast<long>(row_off), SEEK_SET) != 0 ||
+                        std::fread(row_buf.data(), 2U, static_cast<std::size_t>(rw), s_texpack_file) !=
+                            static_cast<std::size_t>(rw)) {
+                        out.clear();
+                        return false;
+                    }
+                    std::uint16_t *dst = out.data() + static_cast<std::size_t>(dy) * static_cast<std::size_t>(uw);
+                    if (uw == rw) {
+                        std::copy_n(row_buf.data(), uw, dst);
+                    } else {
+                        for (int dx = 0; dx < uw; ++dx)
+                            dst[dx] = row_buf[static_cast<std::size_t>(dx * rw / uw)];
+                    }
+                }
+                *out_w = uw;
+                *out_h = uh;
+                return true;
+            }
+        }
+        out.resize(full_elems);
         if (!dsi_texpack_rects_.empty()) {
             const auto key = std::make_tuple(static_cast<std::uint32_t>(page_id), static_cast<std::uint16_t>(rx),
                                              static_cast<std::uint16_t>(ry), static_cast<std::uint16_t>(rw),
@@ -1363,6 +1420,8 @@ bool GameAssets::read_dsi_texpack_region_rgb5a1(int page_id,
                     out.clear();
                     return false;
                 }
+                if (out_w) *out_w = rw;
+                if (out_h) *out_h = rh;
                 return true;
             }
             auto page_it = std::lower_bound(dsi_texpack_rects_.begin(), dsi_texpack_rects_.end(),
@@ -2478,10 +2537,11 @@ void GameAssets::blit(Canvas &canvas,
         const auto key = image_cache_key(r);
         if (dsi_gpu_cached_image(r.w, r.h, fx, fy, fw, fh, angle, tint, alpha, key))
             return;
-        if (read_dsi_texpack_region_rgb5a1(r.page, r.x, r.y, r.w, r.h, dsi_sub_pixels_u16_)) {
-            dsi_gpu_preload_rgb5a1(dsi_sub_pixels_u16_, r.w, r.h, key);
-            (void)dsi_gpu_cached_image(r.w, r.h, fx, fy, fw, fh, angle, tint, alpha, key);
-            return;
+        int tex_w = r.w, tex_h = r.h;
+        if (read_dsi_texpack_region_rgb5a1(r.page, r.x, r.y, r.w, r.h, dsi_sub_pixels_u16_, &tex_w, &tex_h)) {
+            dsi_gpu_preload_rgb5a1(dsi_sub_pixels_u16_, tex_w, tex_h, key);
+            if (dsi_gpu_cached_image(r.w, r.h, fx, fy, fw, fh, angle, tint, alpha, key))
+                return;
         }
         if (r.page >= 0 && static_cast<std::size_t>(r.page) < pages_.size()) {
             const auto page_key = (static_cast<std::uint64_t>(cache_generation_) << 32) |

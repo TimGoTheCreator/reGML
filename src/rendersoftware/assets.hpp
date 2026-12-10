@@ -336,7 +336,9 @@ class GameAssets {
                                           int ry,
                                           int rw,
                                           int rh,
-                                          std::vector<std::uint16_t> &out);
+                                          std::vector<std::uint16_t> &out,
+                                          int *out_w = nullptr,
+                                          int *out_h = nullptr);
     bool read_dsi_texpack_region(int page_id,
                                  int rx,
                                  int ry,
