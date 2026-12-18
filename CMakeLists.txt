@@ -405,9 +405,23 @@ if(REGML_DSI)
     target_compile_definitions(regml_engine PUBLIC REGML_DSI=1 REGML_GLMODERN=0)
     target_compile_definitions(regml PRIVATE REGML_DSI=1)
     target_link_libraries(regml PRIVATE fat)
+    # These translation units are module-level asm with no C++ references; LTO drops
+    # that asm from the objects. Compile them as ordinary objects and anchor one symbol
+    # per file in the link so their archive members (and .itcm code) are always kept.
+    set(REGML_DSI_ITCM_SOURCES
+        src/platform/dsi/dcmp_itcm.cpp
+        src/platform/dsi/mul64_itcm.cpp
+        src/platform/dsi/udiv_itcm.cpp
+    )
+    set_source_files_properties(${REGML_DSI_ITCM_SOURCES} PROPERTIES COMPILE_OPTIONS "-fno-lto")
     target_compile_options(regml_engine PRIVATE $<$<CONFIG:Release>:-O3> $<$<CONFIG:Release>:-flto>)
     target_compile_options(regml PRIVATE $<$<CONFIG:Release>:-O3> $<$<CONFIG:Release>:-flto>)
-    target_link_options(regml PRIVATE $<$<CONFIG:Release>:-flto>)
+    target_link_options(regml PRIVATE
+        $<$<CONFIG:Release>:-flto>
+        -Wl,-u,__aeabi_cdcmple
+        -Wl,-u,__aeabi_lmul
+        -Wl,-u,__udivsi3
+    )
     if(COMMAND nds_create_rom)
         nds_create_rom(regml)
     else()

@@ -228,7 +228,7 @@ void Package::parse_strings(const Chunk &c, LoadLimits limits) {
         auto pointer_bytes = read_bytes(c.data_offset + 4, 4 * count);
         const BinaryView ptr_table(pointer_bytes, c.data_offset + 4);
         strings_.reserve(count);
-        string_lookup_.reserve(count);
+        bool lookup_built = false;
         for (std::size_t i = 0; i < count; ++i) {
             const auto absolute_pointer = static_cast<std::size_t>(ptr_table.u32(i * 4));
             if (absolute_pointer < c.data_offset)
@@ -244,14 +244,23 @@ void Package::parse_strings(const Chunk &c, LoadLimits limits) {
                 i > std::numeric_limits<std::uint32_t>::max())
                 throw Error(ErrorKind::unsupported, "STRG entry exceeds 32-bit address range",
                             absolute_pointer);
+            if (!lookup_built && i != 0 &&
+                absolute_pointer < strings_.back().record_offset) {
+                lookup_built = true;
+                string_lookup_.reserve(count);
+                for (std::size_t j = 0; j < i; ++j)
+                    string_lookup_.push_back(static_cast<std::uint32_t>(j));
+            }
             strings_.push_back({static_cast<std::uint32_t>(absolute_pointer), 0});
-            string_lookup_.push_back(static_cast<std::uint32_t>(i));
+            if (lookup_built)
+                string_lookup_.push_back(static_cast<std::uint32_t>(i));
         }
         std::vector<std::uint8_t>{}.swap(pointer_bytes);
-        std::sort(string_lookup_.begin(), string_lookup_.end(),
-                  [&](std::uint32_t left, std::uint32_t right) {
-                      return strings_[left].record_offset < strings_[right].record_offset;
-                  });
+        if (lookup_built)
+            std::sort(string_lookup_.begin(), string_lookup_.end(),
+                      [&](std::uint32_t left, std::uint32_t right) {
+                          return strings_[left].record_offset < strings_[right].record_offset;
+                      });
         std::vector<std::uint8_t> window(65536);
         std::size_t win_start = 0, win_end = 0;
         const std::size_t chunk_end = c.data_offset + c.size;
@@ -273,9 +282,14 @@ void Package::parse_strings(const Chunk &c, LoadLimits limits) {
             read_into(abs_offset, std::span<std::uint8_t>(dst, len));
         };
         std::size_t compact_size = 0;
-        for (const auto idx : string_lookup_) {
+        bool contiguous = !lookup_built;
+        std::size_t expected_record = records_start;
+        for (std::size_t order = 0; order < count; ++order) {
+            const auto idx = lookup_built ? string_lookup_[order] : order;
             auto &record = strings_[idx];
             const auto abs_ptr = static_cast<std::size_t>(record.record_offset);
+            if (contiguous && abs_ptr != expected_record)
+                contiguous = false;
             const auto local_pointer = abs_ptr - c.data_offset;
             std::array<std::uint8_t, 4> len_buf{};
             read_window(abs_ptr, len_buf.data(), len_buf.size());
@@ -291,14 +305,20 @@ void Package::parse_strings(const Chunk &c, LoadLimits limits) {
             if (length + 1 > std::numeric_limits<std::size_t>::max() - compact_size)
                 throw Error(ErrorKind::unsupported, "STRG strings exceed addressable memory", abs_ptr);
             record.length = static_cast<std::uint32_t>(length);
+            expected_record = abs_ptr + 4 + length + 1;
             compact_size += length + 1;
         }
         string_data_.resize(compact_size);
-        string_data_offsets_.resize(count);
+        string_data_sequential_ = contiguous;
+        string_records_origin_ = records_start;
+        if (!string_data_sequential_)
+            string_data_offsets_.resize(count);
         std::size_t write_pos = 0;
-        for (const auto idx : string_lookup_) {
+        for (std::size_t order = 0; order < count; ++order) {
+            const auto idx = lookup_built ? string_lookup_[order] : order;
             const auto &record = strings_[idx];
-            string_data_offsets_[idx] = write_pos;
+            if (!string_data_sequential_)
+                string_data_offsets_[idx] = write_pos;
             const auto len_with_nul = static_cast<std::size_t>(record.length) + 1;
             read_window(static_cast<std::size_t>(record.record_offset) + 4,
                         reinterpret_cast<std::uint8_t *>(string_data_.data() + write_pos), len_with_nul);
@@ -472,7 +492,6 @@ void Package::parse_code(const Chunk &c, LoadLimits limits) {
         }
         const BinaryView data(header_view, absolute_pointer);
         CodeEntry entry;
-        entry.record_offset = absolute_pointer;
         entry.name_pointer = data.u32(0);
         if (entry.name_pointer != 0)
             (void)string_pointer(entry.name_pointer);
@@ -510,11 +529,24 @@ std::string_view Package::string_at(std::size_t index) const {
     const auto &record = strings_[index];
     if (!bytes_.empty())
         return {reinterpret_cast<const char *>(bytes_.data() + record.record_offset + 4), record.length};
+    if (string_data_sequential_) {
+        const auto offset = static_cast<std::size_t>(record.record_offset) - string_records_origin_ -
+                            4 * index;
+        return {string_data_.data() + offset, record.length};
+    }
     return {string_data_.data() + string_data_offsets_[index], record.length};
 }
 std::string_view Package::string_pointer(std::uint32_t pointer) const {
     if (pointer == 0)
         return {};
+    if (string_lookup_.empty()) {
+        const auto it = std::lower_bound(
+            strings_.begin(), strings_.end(), pointer,
+            [](const StringRecord &record, std::uint32_t key) { return record.record_offset + 4 < key; });
+        if (it == strings_.end() || it->record_offset + 4 != pointer)
+            throw Error(ErrorKind::malformed, "string reference does not target a STRG string", pointer);
+        return string_at(static_cast<std::size_t>(it - strings_.begin()));
+    }
     const auto it = std::lower_bound(
         string_lookup_.begin(), string_lookup_.end(), pointer,
         [&](std::uint32_t index, std::uint32_t key) { return strings_[index].record_offset + 4 < key; });

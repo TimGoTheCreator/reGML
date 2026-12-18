@@ -131,16 +131,33 @@ int main(int argc, char **argv) {
         std::fflush(stdout);
 
         std::filesystem::path package = "/reGML/data.win";
-        if (argc > 1 && argv[1] && argv[1][0] != '\0') {
-            package = argv[1];
-        } else if (std::filesystem::exists("sd:/reGML/data.win")) {
+        std::string start_room;
+        bool package_given = false;
+        for (int i = 1; i < argc; ++i) {
+            if (!argv[i] || argv[i][0] == '\0') {
+                continue;
+            }
+            if (std::strcmp(argv[i], "--start-room") == 0 && i + 1 < argc && argv[i + 1]) {
+                start_room = argv[++i];
+            } else if (std::strncmp(argv[i], "--start-room=", 13) == 0) {
+                start_room = argv[i] + 13;
+            } else if (!package_given) {
+                package = argv[i];
+                package_given = true;
+            }
+        }
+        if (!package_given && std::filesystem::exists("sd:/reGML/data.win")) {
             package = "sd:/reGML/data.win";
         }
 
         std::printf("Package: %s\n", package.string().c_str());
+        if (!start_room.empty()) {
+            std::printf("Start room: %s\n", start_room.c_str());
+        }
         std::fflush(stdout);
 
         regml::PlayOptions options;
+        options.start_room = start_room;
         const std::string pkg_str = package.string();
         if (pkg_str.rfind("sd:", 0) == 0 || std::filesystem::exists("sd:/")) {
             options.save_directory = "sd:/reGML/saves";

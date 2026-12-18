@@ -1,5 +1,8 @@
 #include "audio.hpp"
 #include "bit_cast.hpp"
+#if REGML_DSI
+#include <cstdio>
+#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -475,6 +478,9 @@ GameAudio::GameAudio(const Package &package, std::filesystem::path directory)
 #endif
     if (package_.is_gmrt())
         return;
+#if REGML_DSI
+    dsi_load_pack();
+#endif
     if (const auto *c = package.find_chunk("AUDO"))
         embedded_ = audio_entries(package, *c);
     if (const auto *c = package.find_chunk("SOND")) {
@@ -794,6 +800,19 @@ GameAudio::Clip *GameAudio::load(int id) {
     auto &sound = sound_at(id);
     if (sound.clip)
         return sound.clip.get();
+#if REGML_DSI
+    if (const int entry = dsi_entry_for(id, sound); entry >= 0) {
+        const auto &e = dsi_entries_[static_cast<std::size_t>(entry)];
+        auto clip = std::make_unique<Clip>();
+        clip->silent = true;
+        clip->streamed_frames = std::max<std::size_t>(
+            1, static_cast<std::size_t>(static_cast<std::uint64_t>(e.samples) * 48000u / e.rate));
+        clip->gain = sound.gain;
+        clip->dsi_entry = entry;
+        sound.clip = std::move(clip);
+        return sound.clip.get();
+    }
+#endif
     const auto data = audio_data(sound);
 #if REGML_DSI
     std::size_t frames = dsi_default_streamed_frames;
@@ -938,7 +957,19 @@ GameAudio::Clip *GameAudio::load(int id) {
             return sound.clip.get();
         }
     }
-    sound.clip = decode(read_audio(id));
+    try {
+        try {
+        sound.clip = decode(read_audio(id));
+    } catch (...) {
+        sound.clip = std::make_unique<Clip>();
+        sound.clip->silent = true;
+        sound.clip->streamed_frames = 48'000 * 60 * 60;
+    }
+    } catch (...) {
+        sound.clip = std::make_unique<Clip>();
+        sound.clip->silent = true;
+        sound.clip->streamed_frames = 48'000 * 60 * 60;
+    }
     sound.clip->gain = sound.gain;
     return sound.clip.get();
 #endif
@@ -1254,4 +1285,100 @@ void GameAudio::mix(std::span<float> out, double playback_rate) noexcept {
     for (auto &sample : out)
         sample = std::clamp(sample, -1.0f, 1.0f);
 }
+#if REGML_DSI
+void GameAudio::dsi_load_pack() {
+    const auto path = directory_ / "regml-dsi.sndpack";
+    std::ifstream file(path, std::ios::binary);
+    if (!file)
+        return;
+    std::array<std::uint8_t, dsi_sndpack_header_bytes> header{};
+    if (!file.read(reinterpret_cast<char *>(header.data()), header.size()) ||
+        std::memcmp(header.data(), dsi_sndpack_magic.data(), dsi_sndpack_magic.size()) != 0)
+        return;
+    const BinaryView h(header);
+    const auto count = h.u32(8), name_bytes = h.u32(12);
+    if (count > 100'000 || name_bytes > 4'000'000)
+        return;
+    std::vector<std::uint8_t> table(static_cast<std::size_t>(count) * dsi_sndpack_entry_bytes);
+    std::string names(name_bytes, '\0');
+    if (!file.read(reinterpret_cast<char *>(table.data()), static_cast<std::streamsize>(table.size())) ||
+        !file.read(names.data(), static_cast<std::streamsize>(names.size())))
+        return;
+    const BinaryView t(table);
+    dsi_entries_.resize(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        auto &e = dsi_entries_[i];
+        const std::size_t at = static_cast<std::size_t>(i) * dsi_sndpack_entry_bytes;
+        e.sound = t.u32(at);
+        e.name = t.u32(at + 4);
+        e.rate = t.u32(at + 8);
+        e.samples = t.u32(at + 12);
+        e.data_offset = t.u32(at + 16);
+        e.data_bytes = t.u32(at + 20);
+        if (e.rate == 0 || e.data_bytes < 4)
+            continue;
+        if (e.sound != kDsiSndpackNoSound)
+            dsi_by_sound_.emplace(e.sound, i);
+        if (e.name != kDsiSndpackNoName && e.name < names.size())
+            dsi_by_name_.emplace(std::string(names.c_str() + e.name), i);
+    }
+    dsi_pack_path_ = path.string();
+    std::printf("Sonido: %u sonidos en regml-dsi.sndpack\n", static_cast<unsigned>(count));
+}
+int GameAudio::dsi_entry_for(int id, const Sound &sound) const {
+    if (dsi_entries_.empty())
+        return -1;
+    if (id >= 0 && static_cast<std::size_t>(id) < sounds_.size())
+        if (const auto found = dsi_by_sound_.find(static_cast<std::uint32_t>(id)); found != dsi_by_sound_.end())
+            return static_cast<int>(found->second);
+    if (!sound.filename.empty())
+        if (const auto found = dsi_by_name_.find(dsi_sndpack_key(sound.filename)); found != dsi_by_name_.end())
+            return static_cast<int>(found->second);
+    return -1;
+}
+void GameAudio::dsi_advance(double seconds) {
+    if (!(seconds > 0))
+        return;
+    const double frames = std::min(seconds, 10.0) * 48000.0;
+    std::scoped_lock lock(voices_mutex_);
+    for (auto it = voices_.begin(); it != voices_.end();) {
+        auto &v = it->second;
+        if (!v.paused && v.clip) {
+            const auto length = static_cast<double>(v.clip->frames());
+            v.frame += frames * v.pitch;
+            if (v.frame >= length) {
+                if (v.loop && length > 0) {
+                    v.frame = std::fmod(v.frame, length);
+                } else {
+                    it = voices_.erase(it);
+                    continue;
+                }
+            }
+        }
+        ++it;
+    }
+    const auto advanced = static_cast<std::size_t>(frames);
+    for (auto &[group, gain] : group_gains_) {
+        if (!gain.frames_left)
+            continue;
+        const auto step_frames = std::min(advanced, gain.frames_left);
+        gain.current += gain.step * static_cast<double>(step_frames);
+        gain.frames_left -= step_frames;
+        if (!gain.frames_left)
+            gain.current = gain.target;
+    }
+}
+void GameAudio::dsi_voices(std::vector<DsiVoiceInfo> &out) const {
+    out.clear();
+    std::scoped_lock lock(voices_mutex_);
+    for (const auto &[id, v] : voices_) {
+        if (!v.clip || v.clip->dsi_entry < 0)
+            continue;
+        const auto group = group_gains_.find(v.group);
+        const double group_gain = group == group_gains_.end() ? 1.0 : group->second.current;
+        out.push_back({id, &dsi_entries_[static_cast<std::size_t>(v.clip->dsi_entry)], v.loop, v.paused,
+                       v.gain * v.clip->gain * group_gain, v.pitch});
+    }
+}
+#endif
 } // namespace regml

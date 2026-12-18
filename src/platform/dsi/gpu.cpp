@@ -16,6 +16,14 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
+constexpr std::array<std::uint8_t, 32> kLumToPal = []() {
+    std::array<std::uint8_t, 32> arr{};
+    for (int i = 0; i < 32; ++i) {
+        arr[i] = static_cast<std::uint8_t>(1 + (i * 14 + 15) / 31);
+    }
+    return arr;
+}();
+
 // DS 3D vertices use 4.12 fixed-point (v16, range [-8.0, +7.99975]).
 // Scaling modelview by 128 allows viewport coordinates up to ~1023 pixels.
 constexpr int kCoordScale = 128;
@@ -24,7 +32,7 @@ constexpr v16 kMinDepthV16 = -3686; // -0.90 in 4.12
 constexpr v16 kMaxDepthV16 = 3686;  // +0.90 in 4.12
 
 constexpr std::size_t kMaxTexVramBytes = 352 * 1024;
-constexpr std::size_t kMaxSingleTexBytes = 64 * 1024;
+constexpr std::size_t kMaxSingleTexBytes = 128 * 1024;
 constexpr std::size_t kMaxCachedTextures = 512;
 
 struct CachedTexture {
@@ -165,6 +173,7 @@ std::vector<int> s_prev_delete_textures;
     case 128: return TEXTURE_SIZE_128;
     case 256: return TEXTURE_SIZE_256;
     case 512: return TEXTURE_SIZE_512;
+    case 1024: return TEXTURE_SIZE_1024;
     default: return TEXTURE_SIZE_8;
     }
 }
@@ -623,6 +632,76 @@ inline CachedTexture *lookup_cached_tex(std::uint64_t key) noexcept {
 
 } // namespace
 
+bool dsi_gpu_font_atlas_size(int width, int height, int &upload_w, int &upload_h) noexcept {
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+    struct CacheEntry {
+        int w = 0;
+        int h = 0;
+        int uw = 0;
+        int uh = 0;
+        bool ok = false;
+    };
+    static CacheEntry cache[8];
+    static unsigned next_slot = 0;
+    for (const auto &entry : cache) {
+        if (entry.w == width && entry.h == height) {
+            if (!entry.ok) {
+                return false;
+            }
+            upload_w = entry.uw;
+            upload_h = entry.uh;
+            return true;
+        }
+    }
+    int result_w = 0;
+    int result_h = 0;
+    bool ok = false;
+    const int direct_tex_w = next_pow2_clamped(width, 8, 1024);
+    const int direct_tex_h = next_pow2_clamped(height, 8, 1024);
+    const std::size_t direct_bytes =
+        (static_cast<std::size_t>(direct_tex_w) * static_cast<std::size_t>(direct_tex_h)) / 2u;
+    if (width <= direct_tex_w && height <= direct_tex_h && direct_bytes <= kMaxSingleTexBytes) {
+        result_w = width;
+        result_h = height;
+        ok = true;
+    } else {
+        double best_score = -1.0;
+        for (int tw = 8; tw <= 1024; tw <<= 1) {
+            for (int th = 8; th <= 1024; th <<= 1) {
+                const std::size_t bytes = (static_cast<std::size_t>(tw) * static_cast<std::size_t>(th)) / 2u;
+                if (bytes > kMaxSingleTexBytes) {
+                    continue;
+                }
+                // Scale both axes uniformly so downscaled glyphs keep their aspect ratio.
+                const double scale = std::min({1.0, static_cast<double>(tw) / static_cast<double>(width),
+                                               static_cast<double>(th) / static_cast<double>(height)});
+                const int uw = std::max(1, static_cast<int>(std::lround(width * scale)));
+                const int uh = std::max(1, static_cast<int>(std::lround(height * scale)));
+                if (uw > tw || uh > th) {
+                    continue;
+                }
+                const double score = static_cast<double>(uw) * static_cast<double>(uh);
+                if (score > best_score) {
+                    best_score = score;
+                    result_w = uw;
+                    result_h = uh;
+                    ok = true;
+                }
+            }
+        }
+    }
+    cache[next_slot] = CacheEntry{width, height, result_w, result_h, ok};
+    next_slot = (next_slot + 1u) & 7u;
+    if (!ok) {
+        return false;
+    }
+    upload_w = result_w;
+    upload_h = result_h;
+    return true;
+}
+
 void dsi_gpu_begin() {
     ensure_hw_initialized();
     if (!s_in_frame) {
@@ -1000,8 +1079,8 @@ void dsi_gpu_preload_font_rgb5a1(std::span<const std::uint16_t> pixels,
     }
     ensure_hw_initialized();
 
-    const int tex_w = next_pow2_clamped(width, 8, 512);
-    const int tex_h = next_pow2_clamped(height, 8, 512);
+    const int tex_w = next_pow2_clamped(width, 8, 1024);
+    const int tex_h = next_pow2_clamped(height, 8, 1024);
     const std::size_t tex_bytes = (static_cast<std::size_t>(tex_w) * static_cast<std::size_t>(tex_h)) / 2u;
     if (width > tex_w || height > tex_h || tex_bytes > kMaxSingleTexBytes) {
         dsi_gpu_preload_rgb5a1(pixels, width, height, key);
@@ -1040,7 +1119,7 @@ void dsi_gpu_preload_font_rgb5a1(std::span<const std::uint16_t> pixels,
             const int g = (p >> 5) & 31;
             const int b = (p >> 10) & 31;
             const int lum = (r + g + g + b) >> 2;
-            const std::uint8_t pal_idx = static_cast<std::uint8_t>(1 + (lum * 14 + 15) / 31);
+            const std::uint8_t pal_idx = kLumToPal[std::clamp(lum, 0, 31)];
             dst_row[x >> 1] |= static_cast<std::uint8_t>((x & 1) ? (pal_idx << 4) : pal_idx);
         }
     }
@@ -1155,6 +1234,90 @@ void dsi_gpu_draw_sub_quad_fixed(int gl_id,
     s_last_texture_id = static_cast<std::uint32_t>(gl_id);
 }
 
+void dsi_gpu_draw_sub_quads_fixed(int gl_id,
+                                  const DsiSubQuad *quads,
+                                  std::size_t count,
+                                  unsigned tint,
+                                  std::uint8_t alpha8) noexcept {
+    if (gl_id <= 0 || !quads || count == 0 || (s_blend_enabled && alpha8 == 0)) {
+        return;
+    }
+    const std::int32_t vw_q8 = s_viewport_w << 8;
+    const std::int32_t vh_q8 = s_viewport_h << 8;
+    const std::uint32_t alpha5 = (static_cast<std::uint32_t>(alpha8) * 31u + 127u) / 255u;
+    const bool translucent = s_blend_enabled && alpha5 < 31u;
+    const std::uint32_t opaque_fmt = POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(0);
+    const std::uint32_t color_key = tint & 0xFFFFFFu;
+    bool hw_ready = false;
+    bool in_batch = false;
+    for (std::size_t i = 0; i < count; ++i) {
+        const DsiSubQuad &q = quads[i];
+        if (q.w_q8 == 0 || q.h_q8 == 0) {
+            continue;
+        }
+        const std::int32_t x2_q8 = q.x_q8 + q.w_q8;
+        const std::int32_t y2_q8 = q.y_q8 + q.h_q8;
+        const std::int32_t min_x = (q.w_q8 >= 0) ? q.x_q8 : x2_q8;
+        const std::int32_t max_x = (q.w_q8 >= 0) ? x2_q8 : q.x_q8;
+        const std::int32_t min_y = (q.h_q8 >= 0) ? q.y_q8 : y2_q8;
+        const std::int32_t max_y = (q.h_q8 >= 0) ? y2_q8 : q.y_q8;
+        if (max_x <= 0 || min_x >= vw_q8 || max_y <= 0 || min_y >= vh_q8) {
+            continue;
+        }
+        if (translucent) {
+            if (in_batch) {
+                glEnd();
+                in_batch = false;
+            }
+            dsi_gpu_draw_sub_quad_fixed(gl_id, q.x_q8, q.y_q8, q.w_q8, q.h_q8, q.s0_q4, q.t0_q4,
+                                        q.s1_q4, q.t1_q4, tint, alpha8);
+            continue;
+        }
+        if (!hw_ready) {
+            ensure_hw_initialized();
+            hw_ready = true;
+        }
+        if (!in_batch) {
+            if (s_bound_gl_id != gl_id) {
+                s_bound_gl_id = gl_id;
+                glBindTexture(0, gl_id);
+            }
+            if (s_bound_poly_fmt != opaque_fmt) {
+                s_bound_poly_fmt = opaque_fmt;
+                glPolyFmt(opaque_fmt);
+            }
+            if (s_bound_color != color_key) {
+                s_bound_color = color_key;
+                const std::uint8_t r = static_cast<std::uint8_t>((tint >> 16) & 0xFFu);
+                const std::uint8_t g = static_cast<std::uint8_t>((tint >> 8) & 0xFFu);
+                const std::uint8_t b = static_cast<std::uint8_t>(tint & 0xFFu);
+                glColor3b(r, g, b);
+            }
+            glBegin(GL_QUAD);
+            ++s_frame_draw_calls;
+            ++s_flush_draw_calls;
+            in_batch = true;
+        }
+        const v16 z = next_depth();
+        const v16 vx0 = static_cast<v16>(std::clamp<std::int32_t>(q.x_q8 >> 3, -32768, 32767));
+        const v16 vy0 = static_cast<v16>(std::clamp<std::int32_t>(q.y_q8 >> 3, -32768, 32767));
+        const v16 vx1 = static_cast<v16>(std::clamp<std::int32_t>(x2_q8 >> 3, -32768, 32767));
+        const v16 vy1 = static_cast<v16>(std::clamp<std::int32_t>(y2_q8 >> 3, -32768, 32767));
+        glTexCoord2t16(q.s0_q4, q.t0_q4);
+        glVertex3v16(vx0, vy0, z);
+        glTexCoord2t16(q.s1_q4, q.t0_q4);
+        glVertex3v16(vx1, vy0, z);
+        glTexCoord2t16(q.s1_q4, q.t1_q4);
+        glVertex3v16(vx1, vy1, z);
+        glTexCoord2t16(q.s0_q4, q.t1_q4);
+        glVertex3v16(vx0, vy1, z);
+        s_last_texture_id = static_cast<std::uint32_t>(gl_id);
+    }
+    if (in_batch) {
+        glEnd();
+    }
+}
+
 bool dsi_gpu_cached_image(int width,
                           int height,
                           double x,
@@ -1168,9 +1331,8 @@ bool dsi_gpu_cached_image(int width,
     (void)width;
     (void)height;
     CachedTexture *tex = lookup_cached_tex(key);
-    if (!tex) {
+    if (!tex)
         return false;
-    }
     touch_lru(*tex);
     draw_textured_quad_internal(tex->gl_id, tex->used_w, tex->used_h, x, y, draw_width,
                                 draw_height, 0.0f, 0.0f, 1.0f, 1.0f, angle, tint, opacity);
@@ -1190,9 +1352,8 @@ bool dsi_gpu_cached_sub_image(double x,
                               std::uint64_t key,
                               double angle) {
     CachedTexture *tex = lookup_cached_tex(key);
-    if (!tex) {
+    if (!tex)
         return false;
-    }
     touch_lru(*tex);
     draw_textured_quad_internal(tex->gl_id, tex->used_w, tex->used_h, x, y, dw, dh, u0, v0, u1, v1,
                                 angle, tint, opacity);

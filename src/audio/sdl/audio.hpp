@@ -1,5 +1,8 @@
 #pragma once
 #include "package.hpp"
+#if REGML_DSI
+#include "dsi_sndpack.hpp"
+#endif
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -39,6 +42,19 @@ class GameAudio {
     void mix(std::size_t frames, std::vector<float> &output);
     void mix(std::span<float> output, double playback_rate = 1.0) noexcept;
     void service();
+#if REGML_DSI
+    // The DSi plays sounds on its own hardware channels (src/audio/dsi/output.cpp): it moves the
+    // voices on by the time that passed, then reads them to start, change and stop channels.
+    struct DsiVoiceInfo {
+        int id = 0;
+        const DsiSndpackEntry *entry = nullptr;
+        bool loop = false, paused = false;
+        double gain = 1, pitch = 1;
+    };
+    void dsi_advance(double seconds);
+    void dsi_voices(std::vector<DsiVoiceInfo> &out) const;
+    [[nodiscard]] const std::string &dsi_pack_path() const noexcept { return dsi_pack_path_; }
+#endif
 
   private:
 #if REGML_WIIU
@@ -54,6 +70,9 @@ class GameAudio {
         std::size_t streamed_frames = 0;
         double gain = 1;
         bool silent = false;
+#if REGML_DSI
+        int dsi_entry = -1;
+#endif
         std::size_t frames() const noexcept {
             if (silent)
                 return streamed_frames;
@@ -97,6 +116,12 @@ class GameAudio {
     std::unordered_set<int> missing_audio_groups_;
 #if REGML_DSI
     std::unordered_set<int> dsi_loaded_groups_;
+    std::vector<DsiSndpackEntry> dsi_entries_;
+    std::unordered_map<std::uint32_t, std::size_t> dsi_by_sound_;
+    std::unordered_map<std::string, std::size_t> dsi_by_name_;
+    std::string dsi_pack_path_;
+    void dsi_load_pack();
+    int dsi_entry_for(int id, const Sound &sound) const;
 #endif
     std::vector<Sound> sounds_;
     std::unordered_map<int, Sound> stream_sounds_;

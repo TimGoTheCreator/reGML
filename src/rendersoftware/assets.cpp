@@ -596,10 +596,16 @@ GameAssets::GameAssets(const Package &package, const std::filesystem::path &dire
             ((static_cast<std::size_t>(sprite.width) + 7) / 8) * static_cast<std::size_t>(sprite.height);
         if (mask_size > 64ULL * 1024 * 1024 || (mask_size && mask_count > sp->size / mask_size))
             throw Error(ErrorKind::malformed, "sprite collision mask size exceeds chunk", mask_at);
-        const auto masks = rec(mask_at + 4, *sp, mask_size * mask_count).bytes();
-        sprite.mask_offset = mask_data_.size();
+        const auto masks = rec(mask_at + 4, *sp, mask_size * mask_count);
         sprite.mask_count = mask_count;
-        mask_data_.insert(mask_data_.end(), masks.begin(), masks.end());
+#if REGML_DSI
+        (void)mask_data_;
+        sprite.mask_source = masks.origin();
+#else
+        sprite.mask_offset = mask_data_.size();
+        const auto mask_bytes = masks.bytes();
+        mask_data_.insert(mask_data_.end(), mask_bytes.begin(), mask_bytes.end());
+#endif
         sprites_.push_back(std::move(sprite));
     }
     for (std::size_t i = 0; i < sprites_.size(); ++i) {
@@ -1180,12 +1186,23 @@ bool GameAssets::mask_pixel(int id, double frame, int x, int y) const {
     return (byte & (0x80U >> (x & 7))) != 0;
 }
 std::span<const std::uint8_t> GameAssets::mask_frame(int id, std::size_t frame) const {
+    id = unpack_sprite_reference(id);
     const auto &s = sprite(id);
     if (frame >= s.mask_count)
         throw Error(ErrorKind::vm, "sprite mask frame out of range");
     const auto mask_size = ((static_cast<std::size_t>(s.width) + 7) / 8) * static_cast<std::size_t>(s.height);
+#if REGML_DSI
+    if (static_cast<std::size_t>(id) >= mask_cache_.size())
+        mask_cache_.resize(static_cast<std::size_t>(id) + 1);
+    auto &cached = mask_cache_[static_cast<std::size_t>(id)];
+    if (!cached)
+        cached = std::make_unique<std::vector<std::uint8_t>>(
+            package_.read_bytes(s.mask_source, mask_size * s.mask_count));
+    return std::span<const std::uint8_t>(*cached).subspan(frame * mask_size, mask_size);
+#else
     const auto offset = s.mask_offset + frame * mask_size;
     return std::span<const std::uint8_t>(mask_data_).subspan(offset, mask_size);
+#endif
 }
 std::pair<int, int> GameAssets::background_size(int id) const {
     if (id < 0 || static_cast<std::size_t>(id) >= backgrounds_.size())
@@ -1323,7 +1340,9 @@ bool GameAssets::read_dsi_texpack_region_rgb5a1(int page_id,
                                                   int rh,
                                                   std::vector<std::uint16_t> &out,
                                                   int *out_w,
-                                                  int *out_h) {
+                                                  int *out_h,
+                                                  int target_w,
+                                                  int target_h) {
     if (dsi_texpack_path_.empty() || page_id < 0 ||
         static_cast<std::size_t>(page_id) >= dsi_texpack_pages_.size() || rw <= 0 || rh <= 0) {
         return false;
@@ -1349,8 +1368,145 @@ bool GameAssets::read_dsi_texpack_region_rgb5a1(int page_id,
     if (!s_texpack_file)
         return false;
     try {
+        if (target_w > 0 || target_h > 0) {
+            if (target_w <= 0 || target_h <= 0 || target_w > rw || target_h > rh) {
+                return false;
+            }
+            if (target_w != rw || target_h != rh) {
+                std::uint64_t base = 0;
+                int rect_x = 0, rect_y = 0, rect_w = 0;
+                if (!dsi_texpack_rects_.empty()) {
+                    const auto key = std::make_tuple(static_cast<std::uint32_t>(page_id),
+                                                     static_cast<std::uint16_t>(rx),
+                                                     static_cast<std::uint16_t>(ry),
+                                                     static_cast<std::uint16_t>(rw),
+                                                     static_cast<std::uint16_t>(rh));
+                    auto it = std::lower_bound(dsi_texpack_rects_.begin(), dsi_texpack_rects_.end(), key,
+                                               [](const DsiTexpackRect &a, const auto &k) {
+                                                   return std::tie(a.page, a.rx, a.ry, a.rw, a.rh) < k;
+                                               });
+                    if (it != dsi_texpack_rects_.end() &&
+                        std::tie(it->page, it->rx, it->ry, it->rw, it->rh) == key) {
+                        base = it->data_offset;
+                        rect_x = rx;
+                        rect_y = ry;
+                        rect_w = rw;
+                    } else {
+                        bool found = false;
+                        auto page_it =
+                            std::lower_bound(dsi_texpack_rects_.begin(), dsi_texpack_rects_.end(),
+                                             static_cast<std::uint32_t>(page_id),
+                                             [](const DsiTexpackRect &a, std::uint32_t pg) { return a.page < pg; });
+                        for (; page_it != dsi_texpack_rects_.end() &&
+                               page_it->page == static_cast<std::uint32_t>(page_id);
+                             ++page_it) {
+                            if (rx >= page_it->rx && ry >= page_it->ry &&
+                                rx + rw <= static_cast<int>(page_it->rx) + page_it->rw &&
+                                ry + rh <= static_cast<int>(page_it->ry) + page_it->rh) {
+                                base = page_it->data_offset;
+                                rect_x = page_it->rx;
+                                rect_y = page_it->ry;
+                                rect_w = page_it->rw;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            return false;
+                        }
+                    }
+                } else if (tp_page.data_bytes != 0) {
+                    base = tp_page.data_offset;
+                    rect_x = 0;
+                    rect_y = 0;
+                    rect_w = static_cast<int>(tp_page.scaled_w);
+                } else {
+                    return false;
+                }
+                static std::vector<std::uint16_t> row_buf;
+                row_buf.resize(static_cast<std::size_t>(rw));
+                static std::vector<std::uint32_t> accum;
+                const std::uint32_t tw = static_cast<std::uint32_t>(target_w);
+                accum.assign(static_cast<std::size_t>(tw) * 5u, 0u);
+                static std::vector<std::uint16_t> col_map;
+                col_map.resize(static_cast<std::size_t>(rw));
+                for (int sx = 0; sx < rw; ++sx) {
+                    col_map[static_cast<std::size_t>(sx)] =
+                        static_cast<std::uint16_t>(sx * target_w / rw);
+                }
+                out.assign(static_cast<std::size_t>(target_w) * static_cast<std::size_t>(target_h), 0u);
+                auto flush_row = [&](int dy) {
+                    std::uint16_t *dst =
+                        out.data() + static_cast<std::size_t>(dy) * static_cast<std::size_t>(target_w);
+                    for (int dx = 0; dx < target_w; ++dx) {
+                        const std::size_t ux = static_cast<std::size_t>(dx);
+                        const std::uint32_t cnt = accum[3u * tw + ux];
+                        const std::uint32_t tot = accum[4u * tw + ux];
+                        std::uint16_t p = 0;
+                        if (cnt > 0u && cnt * 4u >= tot) {
+                            const std::uint32_t r = (accum[ux] + cnt / 2u) / cnt;
+                            const std::uint32_t g = (accum[tw + ux] + cnt / 2u) / cnt;
+                            const std::uint32_t b = (accum[2u * tw + ux] + cnt / 2u) / cnt;
+                            p = static_cast<std::uint16_t>((r & 31u) | ((g & 31u) << 5) |
+                                                           ((b & 31u) << 10) | 0x8000u);
+                        }
+                        dst[dx] = p;
+                    }
+                    std::fill(accum.begin(), accum.end(), 0u);
+                };
+                const std::uint64_t src_col_off = static_cast<std::uint64_t>(rx - rect_x) * 2ULL;
+                const std::uint64_t row_stride = static_cast<std::uint64_t>(rect_w) * 2ULL;
+                std::uint64_t next_off = std::numeric_limits<std::uint64_t>::max();
+                int cur_dy = -1;
+                for (int sy = 0; sy < rh; ++sy) {
+                    const int dy = sy * target_h / rh;
+                    if (dy != cur_dy) {
+                        if (cur_dy >= 0) {
+                            flush_row(cur_dy);
+                        }
+                        cur_dy = dy;
+                    }
+                    const std::uint64_t off =
+                        base + static_cast<std::uint64_t>(ry - rect_y + sy) * row_stride + src_col_off;
+                    if (off != next_off) {
+                        if (std::fseek(s_texpack_file, static_cast<long>(off), SEEK_SET) != 0) {
+                            out.clear();
+                            return false;
+                        }
+                    }
+                    if (std::fread(row_buf.data(), 2U, static_cast<std::size_t>(rw), s_texpack_file) !=
+                        static_cast<std::size_t>(rw)) {
+                        out.clear();
+                        return false;
+                    }
+                    if (sy + 1 < rh) {
+                        next_off =
+                            base + static_cast<std::uint64_t>(ry - rect_y + sy + 1) * row_stride + src_col_off;
+                    } else {
+                        next_off = std::numeric_limits<std::uint64_t>::max();
+                    }
+                    for (int sx = 0; sx < rw; ++sx) {
+                        const std::uint16_t p = row_buf[static_cast<std::size_t>(sx)];
+                        const std::size_t dx = col_map[static_cast<std::size_t>(sx)];
+                        if ((p & 0x8000u) != 0u) {
+                            accum[dx] += (p & 31u);
+                            accum[tw + dx] += ((p >> 5) & 31u);
+                            accum[2u * tw + dx] += ((p >> 10) & 31u);
+                            accum[3u * tw + dx] += 1u;
+                        }
+                        accum[4u * tw + dx] += 1u;
+                    }
+                }
+                if (cur_dy >= 0) {
+                    flush_row(cur_dy);
+                }
+                if (out_w) *out_w = target_w;
+                if (out_h) *out_h = target_h;
+                return true;
+            }
+        }
         const std::size_t full_elems = static_cast<std::size_t>(rw) * static_cast<std::size_t>(rh);
-        if (out_w && out_h && full_elems > 32768U && !dsi_texpack_rects_.empty()) {
+        if (out_w && out_h && target_w <= 0 && target_h <= 0 && full_elems > 32768U && !dsi_texpack_rects_.empty()) {
             const auto key = std::make_tuple(static_cast<std::uint32_t>(page_id), static_cast<std::uint16_t>(rx),
                                              static_cast<std::uint16_t>(ry), static_cast<std::uint16_t>(rw),
                                              static_cast<std::uint16_t>(rh));
@@ -1737,28 +1893,53 @@ GameAssets::Page &GameAssets::load_page(int id) {
         std::ifstream texpack(dsi_texpack_path_, std::ios::binary);
         if (!texpack)
             throw Error(ErrorKind::io, "cannot open regml-dsi.texpack: " + dsi_texpack_path_.string());
-        texpack.seekg(static_cast<std::streamoff>(tp_page.data_offset), std::ios::beg);
         const std::size_t pixel_count = width * height;
         pixels.resize(pixel_count);
-        std::array<std::uint8_t, 65536> chunk{};
-        std::size_t remaining = tp_page.data_bytes;
-        std::size_t out_idx = 0;
-        while (remaining > 0) {
-            const std::size_t to_read = std::min(remaining, chunk.size());
-            if (!texpack.read(reinterpret_cast<char *>(chunk.data()), static_cast<std::streamsize>(to_read)))
-                throw Error(ErrorKind::io, "failed reading regml-dsi.texpack page");
-            for (std::size_t j = 0; j + 1 < to_read && out_idx < pixel_count; j += 2) {
-                const std::uint16_t p = read_le16(chunk.data() + j);
-                const std::uint32_t r5 = p & 0x1fU;
-                const std::uint32_t g5 = (p >> 5) & 0x1fU;
-                const std::uint32_t b5 = (p >> 10) & 0x1fU;
-                const std::uint32_t r = (r5 << 3) | (r5 >> 2);
-                const std::uint32_t g = (g5 << 3) | (g5 >> 2);
-                const std::uint32_t b = (b5 << 3) | (b5 >> 2);
-                const std::uint32_t a = (p & 0x8000U) ? 255U : 0U;
-                pixels[out_idx++] = (a << 24) | (r << 16) | (g << 8) | b;
+        const auto decode_pixel = [](std::uint16_t p) noexcept -> std::uint32_t {
+            const std::uint32_t r5 = p & 0x1fU;
+            const std::uint32_t g5 = (p >> 5) & 0x1fU;
+            const std::uint32_t b5 = (p >> 10) & 0x1fU;
+            const std::uint32_t r = (r5 << 3) | (r5 >> 2);
+            const std::uint32_t g = (g5 << 3) | (g5 >> 2);
+            const std::uint32_t b = (b5 << 3) | (b5 >> 2);
+            const std::uint32_t a = (p & 0x8000U) ? 255U : 0U;
+            return (a << 24) | (r << 16) | (g << 8) | b;
+        };
+        if (tp_page.data_bytes != 0) {
+            texpack.seekg(static_cast<std::streamoff>(tp_page.data_offset), std::ios::beg);
+            std::array<std::uint8_t, 65536> chunk{};
+            std::size_t remaining = tp_page.data_bytes;
+            std::size_t out_idx = 0;
+            while (remaining > 0) {
+                const std::size_t to_read = std::min(remaining, chunk.size());
+                if (!texpack.read(reinterpret_cast<char *>(chunk.data()), static_cast<std::streamsize>(to_read)))
+                    throw Error(ErrorKind::io, "failed reading regml-dsi.texpack page");
+                for (std::size_t j = 0; j + 1 < to_read && out_idx < pixel_count; j += 2)
+                    pixels[out_idx++] = decode_pixel(read_le16(chunk.data() + j));
+                remaining -= to_read;
             }
-            remaining -= to_read;
+        } else if (!dsi_texpack_rects_.empty()) {
+            // RDSI2 stores deduplicated rectangles instead of full pages.
+            std::vector<std::uint16_t> row;
+            for (const auto &rect : dsi_texpack_rects_) {
+                if (rect.page != static_cast<std::uint32_t>(id) || rect.rw == 0 || rect.rh == 0 ||
+                    rect.data_offset == 0)
+                    continue;
+                if (static_cast<int>(rect.rx) + static_cast<int>(rect.rw) > static_cast<int>(width) ||
+                    static_cast<int>(rect.ry) + static_cast<int>(rect.rh) > static_cast<int>(height))
+                    continue;
+                row.resize(rect.rw);
+                texpack.seekg(static_cast<std::streamoff>(rect.data_offset), std::ios::beg);
+                for (std::uint32_t y = 0; y < rect.rh; ++y) {
+                    if (!texpack.read(reinterpret_cast<char *>(row.data()),
+                                      static_cast<std::streamsize>(rect.rw * sizeof(std::uint16_t))))
+                        throw Error(ErrorKind::io, "failed reading regml-dsi.texpack rect");
+                    std::uint32_t *dst =
+                        pixels.data() + static_cast<std::size_t>(rect.ry + y) * width + rect.rx;
+                    for (std::uint32_t x = 0; x < rect.rw; ++x)
+                        dst[x] = decode_pixel(row[x]);
+                }
+            }
         }
     } else if (is_png) {
         pixels.resize(width * height);
@@ -3592,9 +3773,6 @@ void GameAssets::draw_text(Canvas &canvas,
                               : 0.0;
     double lx = start, ly = valign != 0 ? -font_h * valign / 2.0 : 0.0;
 
-
-
-
 #if REGML_WII || REGML_DSI || REGML_GX2
     if (canvas.gpu_target() && !f.page_per_glyph && angle == 0 && sx > 0 && sy > 0 && view_sx_ > 0 &&
         view_sy_ > 0 && alpha > 0 && !text.empty() && atlas.page >= 0 &&
@@ -3603,15 +3781,25 @@ void GameAssets::draw_text(Canvas &canvas,
                               (static_cast<std::uint32_t>(atlas.page) + 1U);
         int page_w = pages_[static_cast<std::size_t>(atlas.page)].width;
         int page_h = pages_[static_cast<std::size_t>(atlas.page)].height;
+        const auto page_idx = static_cast<std::size_t>(atlas.page);
+        const bool has_tp_page = page_idx < dsi_texpack_pages_.size() && dsi_texpack_pages_[page_idx].valid;
 #if REGML_WII
         const bool cached = ensure_wii_gpu_page(atlas.page, page_key, page_w, page_h);
 #elif REGML_DSI
-        const bool use_font_subatlas = atlas.w > 0 && atlas.h > 0 && atlas.w <= 512 && atlas.h <= 512;
-        const std::uint64_t active_key =
+        int font_upload_w = 0;
+        int font_upload_h = 0;
+        const bool use_font_subatlas =
+            atlas.w > 0 && atlas.h > 0 && (has_tp_page || (atlas.w <= 512 && atlas.h <= 512)) &&
+            dsi_gpu_font_atlas_size(atlas.w, atlas.h, font_upload_w, font_upload_h);
+        const std::uint64_t base_active_key =
             use_font_subatlas
                 ? ((static_cast<std::uint64_t>(cache_generation_) << 32) | 0x80000000ULL |
                    static_cast<std::uint32_t>(font))
                 : page_key;
+        const std::uint64_t active_key =
+            (!use_font_subatlas)
+                ? (base_active_key ^ (static_cast<std::uint64_t>(atlas.x) << 48) ^ (static_cast<std::uint64_t>(atlas.y) << 32))
+                : base_active_key;
         DsiTexHandle dsi_tex{};
         bool cached = false;
         if (use_font_subatlas) {
@@ -3621,12 +3809,13 @@ void GameAssets::draw_text(Canvas &canvas,
                 if (page_w <= 0 || page_h <= 0)
                     (void)page_dimensions(atlas.page, page_w, page_h);
             } else {
-                const bool tp_ok =
-                    read_dsi_texpack_region_rgb5a1(atlas.page, atlas.x, atlas.y, atlas.w, atlas.h, dsi_sub_pixels_u16_);
+                const bool tp_ok = read_dsi_texpack_region_rgb5a1(
+                    atlas.page, atlas.x, atlas.y, atlas.w, atlas.h, dsi_sub_pixels_u16_, nullptr, nullptr,
+                    font_upload_w, font_upload_h);
                 if (tp_ok) {
                     if (page_w <= 0 || page_h <= 0)
                         (void)page_dimensions(atlas.page, page_w, page_h);
-                    dsi_gpu_preload_font_rgb5a1(dsi_sub_pixels_u16_, atlas.w, atlas.h, active_key);
+                    dsi_gpu_preload_font_rgb5a1(dsi_sub_pixels_u16_, font_upload_w, font_upload_h, active_key);
                 } else {
                     const auto &page = load_page(atlas.page);
                     page_w = page.width;
@@ -3651,7 +3840,7 @@ void GameAssets::draw_text(Canvas &canvas,
         } else {
             cached = ensure_dsi_gpu_page(atlas.page, page_key, page_w, page_h);
             if (cached)
-                dsi_tex = dsi_gpu_resolve_cached_image(active_key);
+                dsi_tex = dsi_gpu_resolve_cached_image(page_key);
         }
 #else
         bool cached = gx2::gx2_gpu_has_cached_image(page_key);
@@ -3667,8 +3856,6 @@ void GameAssets::draw_text(Canvas &canvas,
 #endif
         if (page_w > 0 && page_h > 0 && cached) {
             const unsigned tint = ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff);
-            const auto page_idx = static_cast<std::size_t>(atlas.page);
-            const bool has_tp_page = page_idx < dsi_texpack_pages_.size() && dsi_texpack_pages_[page_idx].valid;
             const int orig_w = has_tp_page ? static_cast<int>(dsi_texpack_pages_[page_idx].orig_w) : page_w;
             const int orig_h = has_tp_page ? static_cast<int>(dsi_texpack_pages_[page_idx].orig_h) : page_h;
             const float f_line_advance = static_cast<float>(font_h) + 2.0f;
@@ -3691,41 +3878,58 @@ void GameAssets::draw_text(Canvas &canvas,
             auto fast_round = [](float v) -> std::int32_t {
                 return static_cast<std::int32_t>(v >= 0.0f ? v + 0.5f : v - 0.5f);
             };
-            static std::uint64_t s_cached_font_key = 0;
-            static std::int32_t s_cached_sx_q4 = 16;
-            static std::int32_t s_cached_sy_q4 = 16;
-            static std::int32_t s_cached_ox_q4 = 0;
-            static std::int32_t s_cached_oy_q4 = 0;
+            struct FontCacheEntry {
+                std::uint64_t key = 0;
+                std::int32_t sx_q4 = 16;
+                std::int32_t sy_q4 = 16;
+                std::int32_t ox_q4 = 0;
+                std::int32_t oy_q4 = 0;
+            };
+            static FontCacheEntry s_font_cache[4];
+            const std::size_t cache_idx = static_cast<std::size_t>((active_key ^ (active_key >> 16)) & 3);
+            auto &cached_entry = s_font_cache[cache_idx];
             std::int32_t dsi_sx_q4, dsi_sy_q4, dsi_ox_q4, dsi_oy_q4;
-            if (s_cached_font_key == active_key) {
-                dsi_sx_q4 = s_cached_sx_q4;
-                dsi_sy_q4 = s_cached_sy_q4;
-                dsi_ox_q4 = s_cached_ox_q4;
-                dsi_oy_q4 = s_cached_oy_q4;
+            if (cached_entry.key == active_key) {
+                dsi_sx_q4 = cached_entry.sx_q4;
+                dsi_sy_q4 = cached_entry.sy_q4;
+                dsi_ox_q4 = cached_entry.ox_q4;
+                dsi_oy_q4 = cached_entry.oy_q4;
             } else {
-                const float dsi_scale_x =
+                const float page_scale_x =
                     (orig_w == page_w) ? 1.0f : static_cast<float>(page_w) / static_cast<float>(orig_w);
-                const float dsi_scale_y =
+                const float page_scale_y =
                     (orig_h == page_h) ? 1.0f : static_cast<float>(page_h) / static_cast<float>(orig_h);
+                const int tex_src_w = use_font_subatlas ? atlas.w : page_w;
+                const int tex_src_h = use_font_subatlas ? atlas.h : page_h;
+                const float upload_scale_x =
+                    (tex_src_w > 0 && dsi_tex.used_w > 0)
+                        ? static_cast<float>(dsi_tex.used_w) / static_cast<float>(tex_src_w)
+                        : 1.0f;
+                const float upload_scale_y =
+                    (tex_src_h > 0 && dsi_tex.used_h > 0)
+                        ? static_cast<float>(dsi_tex.used_h) / static_cast<float>(tex_src_h)
+                        : 1.0f;
+                const float dsi_scale_x = page_scale_x * upload_scale_x;
+                const float dsi_scale_y = page_scale_y * upload_scale_y;
                 const float dsi_frac_x = f.has_orig_atlas
-                                             ? (static_cast<float>(f.orig_atlas_x) * dsi_scale_x -
+                                             ? (static_cast<float>(f.orig_atlas_x) * page_scale_x -
                                                 static_cast<float>(atlas.x))
                                              : 0.0f;
                 const float dsi_frac_y = f.has_orig_atlas
-                                             ? (static_cast<float>(f.orig_atlas_y) * dsi_scale_y -
+                                             ? (static_cast<float>(f.orig_atlas_y) * page_scale_y -
                                                 static_cast<float>(atlas.y))
                                              : 0.0f;
                 const float dsi_atlas_x = use_font_subatlas ? 0.0f : static_cast<float>(atlas.x);
                 const float dsi_atlas_y = use_font_subatlas ? 0.0f : static_cast<float>(atlas.y);
                 dsi_sx_q4 = fast_round(dsi_scale_x * 16.0f);
                 dsi_sy_q4 = fast_round(dsi_scale_y * 16.0f);
-                dsi_ox_q4 = fast_round((dsi_atlas_x + dsi_frac_x) * 16.0f);
-                dsi_oy_q4 = fast_round((dsi_atlas_y + dsi_frac_y) * 16.0f);
-                s_cached_font_key = active_key;
-                s_cached_sx_q4 = dsi_sx_q4;
-                s_cached_sy_q4 = dsi_sy_q4;
-                s_cached_ox_q4 = dsi_ox_q4;
-                s_cached_oy_q4 = dsi_oy_q4;
+                dsi_ox_q4 = fast_round((dsi_atlas_x + dsi_frac_x) * upload_scale_x * 16.0f);
+                dsi_oy_q4 = fast_round((dsi_atlas_y + dsi_frac_y) * upload_scale_y * 16.0f);
+                cached_entry.key = active_key;
+                cached_entry.sx_q4 = dsi_sx_q4;
+                cached_entry.sy_q4 = dsi_sy_q4;
+                cached_entry.ox_q4 = dsi_ox_q4;
+                cached_entry.oy_q4 = dsi_oy_q4;
             }
             const int alpha_i = fast_round(static_cast<float>(alpha) * 255.0f);
             const std::uint8_t dsi_alpha8 = static_cast<std::uint8_t>(alpha_i < 0 ? 0 : (alpha_i > 255 ? 255 : alpha_i));
@@ -3745,6 +3949,15 @@ void GameAssets::draw_text(Canvas &canvas,
             const float inv_orig_h = 1.0f / static_cast<float>(orig_h);
 #endif
 #if REGML_DSI
+            constexpr std::size_t kGlyphBatch = 32;
+            static DsiSubQuad s_glyph_quads[kGlyphBatch];
+            std::size_t glyph_quad_count = 0;
+            auto flush_glyph_quads = [&]() {
+                if (glyph_quad_count > 0) {
+                    dsi_gpu_draw_sub_quads_fixed(dsi_tex.gl_id, s_glyph_quads, glyph_quad_count, tint, dsi_alpha8);
+                    glyph_quad_count = 0;
+                }
+            };
             for (char raw : text) {
                 const auto ch = static_cast<unsigned char>(raw);
                 if (ch == '\n' || ch == '#') {
@@ -3758,17 +3971,24 @@ void GameAssets::draw_text(Canvas &canvas,
                 const auto &g = f.glyphs[ch];
                 if (g.w > 0 && g.h > 0) {
                     if (dsi_tex.gl_id > 0) {
-                        const std::int32_t dx_q8 = base_x_q8 + (flx_i + g.offset) * total_sx_q8;
-                        const std::int32_t dw_q8 = static_cast<std::int32_t>(g.w) * total_sx_q8;
-                        const std::int32_t dh_q8 = static_cast<std::int32_t>(g.h) * total_sy_q8;
+                        if (glyph_quad_count >= kGlyphBatch) {
+                            flush_glyph_quads();
+                        }
+                        auto &q = s_glyph_quads[glyph_quad_count++];
+                        q.x_q8 = base_x_q8 + (flx_i + g.offset) * total_sx_q8;
+                        q.y_q8 = draw_y_q8;
+                        q.w_q8 = static_cast<std::int32_t>(g.w) * total_sx_q8;
+                        q.h_q8 = static_cast<std::int32_t>(g.h) * total_sy_q8;
                         const std::int16_t s0_q4 = static_cast<std::int16_t>(dsi_ox_q4 + g.x * dsi_sx_q4 + 1);
                         const std::int16_t t0_q4 = static_cast<std::int16_t>(dsi_oy_q4 + g.y * dsi_sy_q4 + 1);
                         const std::int16_t s1_q4 = static_cast<std::int16_t>(
                             std::max<std::int32_t>(s0_q4, dsi_ox_q4 + (g.x + g.w) * dsi_sx_q4 - 1));
                         const std::int16_t t1_q4 = static_cast<std::int16_t>(
                             std::max<std::int32_t>(t0_q4, dsi_oy_q4 + (g.y + g.h) * dsi_sy_q4 - 1));
-                        dsi_gpu_draw_sub_quad_fixed(dsi_tex.gl_id, dx_q8, draw_y_q8, dw_q8, dh_q8,
-                                                    s0_q4, t0_q4, s1_q4, t1_q4, tint, dsi_alpha8);
+                        q.s0_q4 = s0_q4;
+                        q.t0_q4 = t0_q4;
+                        q.s1_q4 = s1_q4;
+                        q.t1_q4 = t1_q4;
                     } else {
                         const int gx = orig_w != page_w ? static_cast<int>(g.x * page_w / orig_w) : g.x;
                         const int gy = orig_h != page_h ? static_cast<int>(g.y * page_h / orig_h) : g.y;
@@ -3782,6 +4002,7 @@ void GameAssets::draw_text(Canvas &canvas,
                 }
                 flx_i += g.shift;
             }
+            flush_glyph_quads();
 #else
             for (char raw : text) {
                 const auto ch = static_cast<unsigned char>(raw);

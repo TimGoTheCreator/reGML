@@ -77,6 +77,7 @@ LinkedPackage link_legacy_package(const Package &package,
     };
     std::vector<ProgramRange> ranges;
     std::vector<std::uint8_t> optional_bits;
+    std::vector<std::uint32_t> site_values;
     if (lazy_programs) {
         std::size_t reference_count = 0;
         auto add_occurrences = [&](std::uint32_t occurrences, std::size_t at) {
@@ -170,7 +171,7 @@ LinkedPackage link_legacy_package(const Package &package,
         const auto reserve_hint =
             std::min({reference_count, package.code().size() * 64, std::size_t{512 * 1024}});
         result.reference_addresses.reserve(reserve_hint);
-        result.reference_symbols.reserve(reserve_hint);
+        site_values.reserve(reserve_hint);
         optional_bits.reserve((reserve_hint + 7) / 8);
         for (const auto &range : ranges) {
             const auto code_index = result.shared_code ? result.program_code_entries[range.index] : range.index;
@@ -180,20 +181,20 @@ LinkedPackage link_legacy_package(const Package &package,
             result.instruction_count += program.instructions.size();
             if (result.instruction_count > 10'000'000)
                 throw Error(ErrorKind::unsupported, "package instruction limit exceeded");
-            if (result.reference_symbols.size() > std::numeric_limits<std::uint32_t>::max())
+            if (site_values.size() > std::numeric_limits<std::uint32_t>::max())
                 throw Error(ErrorKind::unsupported, "compact reference table exceeds 32-bit range");
             auto &program_range = result.program_reference_ranges[range.index];
-            program_range.offset = static_cast<std::uint32_t>(result.reference_symbols.size());
+            program_range.offset = static_cast<std::uint32_t>(site_values.size());
             for (const auto &ins : program.instructions) {
                 const bool variable_op = variable_reference(ins);
                 const bool function_op = function_reference(ins, version);
                 if (function_op || variable_op) {
-                    const auto ref_idx = result.reference_symbols.size();
+                    const auto ref_idx = site_values.size();
                     result.reference_addresses.push_back(
                         static_cast<std::uint32_t>(program.origin + ins.offset));
-                    result.reference_symbols.push_back((ins.reference_value() & reference_operand_mask) |
-                                                       (variable_op ? reference_variable_flag : 0U) |
-                                                       reference_site_flag);
+                    site_values.push_back((ins.reference_value() & reference_operand_mask) |
+                                          (variable_op ? reference_variable_flag : 0U) |
+                                          reference_site_flag);
                     if ((ref_idx >> 3) >= optional_bits.size())
                         optional_bits.push_back(0);
                     if (optional_function_reference(ins, version))
@@ -204,7 +205,7 @@ LinkedPackage link_legacy_package(const Package &package,
                     throw Error(ErrorKind::malformed, "string immediate is out of range",
                                 program.origin + ins.offset + 4);
             }
-            const auto count = result.reference_symbols.size() - program_range.offset;
+            const auto count = site_values.size() - program_range.offset;
             if (count > std::numeric_limits<std::uint32_t>::max())
                 throw Error(ErrorKind::unsupported, "per-program reference table exceeds 32-bit range");
             program_range.count = static_cast<std::uint32_t>(count);
@@ -322,7 +323,7 @@ LinkedPackage link_legacy_package(const Package &package,
             if (found == result.reference_addresses.end() || *found != addr)
                 return false;
             const auto ref_idx = static_cast<std::size_t>(found - result.reference_addresses.begin());
-            const auto site_symbol = result.reference_symbols[ref_idx];
+            const auto site_symbol = site_values[ref_idx];
             return (site_symbol & reference_site_flag) != 0 && (site_symbol & reference_variable_flag) == 0;
         }
         const Instruction *ins = find_instruction(addr);
@@ -349,7 +350,7 @@ LinkedPackage link_legacy_package(const Package &package,
                                     address);
                     const auto ref_idx =
                         static_cast<std::size_t>(found - result.reference_addresses.begin());
-                    auto &site_symbol = result.reference_symbols[ref_idx];
+                    auto &site_symbol = site_values[ref_idx];
                     if ((site_symbol & reference_site_flag) == 0 ||
                         ((site_symbol & reference_variable_flag) != 0) != variable)
                         throw Error(ErrorKind::malformed, "reference chain targets wrong instruction kind",
@@ -402,18 +403,30 @@ LinkedPackage link_legacy_package(const Package &package,
     resolve(result.variables, true);
     resolve(result.functions, false);
     result.reference_addresses.shrink_to_fit();
-    result.reference_symbols.shrink_to_fit();
     if (lazy_programs) {
-        for (std::size_t i = 0; i < result.reference_symbols.size(); ++i) {
-            if (result.reference_symbols[i] >= reference_variable_flag) {
+        constexpr auto compact_no_symbol = std::numeric_limits<LinkedPackage::ReferenceSymbol>::max();
+        result.reference_symbols.resize(site_values.size());
+        for (std::size_t i = 0; i < site_values.size(); ++i) {
+            auto symbol = site_values[i];
+            if (symbol >= reference_variable_flag) {
                 const bool is_optional = (optional_bits[i >> 3] & (1U << (i & 7))) != 0;
                 if (!is_optional)
                     throw Error(ErrorKind::malformed,
                                 "variable or function instruction missing from symbol chains",
                                 result.reference_addresses[i]);
-                result.reference_symbols[i] = Instruction::no_symbol;
+                symbol = Instruction::no_symbol;
+            }
+            if (symbol == Instruction::no_symbol) {
+                result.reference_symbols[i] = compact_no_symbol;
+            } else {
+                if (symbol >= compact_no_symbol)
+                    throw Error(ErrorKind::unsupported, "symbol ID exceeds compact reference range",
+                                result.reference_addresses[i]);
+                result.reference_symbols[i] = static_cast<LinkedPackage::ReferenceSymbol>(symbol);
             }
         }
+        std::vector<std::uint32_t>().swap(site_values);
+        result.reference_symbols.shrink_to_fit();
         std::vector<std::uint8_t>().swap(optional_bits);
         result.lazy_programs = true;
         result.release_programs();
@@ -461,7 +474,7 @@ Instruction LinkedPackage::decode_streamed_instruction(const Package &package,
     const auto found = std::lower_bound(begin, end, address);
     if (found != end && *found == address) {
         const auto sym = reference_symbols[static_cast<std::size_t>(found - reference_addresses.begin())];
-        if (sym != Instruction::no_symbol)
+        if (sym != std::numeric_limits<ReferenceSymbol>::max())
             ins.symbol_id = sym;
     }
     return ins;
@@ -513,7 +526,7 @@ Program &LinkedPackage::program(const Package &package, std::size_t index) {
             throw Error(ErrorKind::malformed, "compact program reference misses an instruction", address);
         if (binding < binding_end && reference_addresses[binding] == address) {
             const auto symbol = reference_symbols[binding];
-            if (symbol != Instruction::no_symbol)
+            if (symbol != std::numeric_limits<ReferenceSymbol>::max())
                 ins.symbol_id = symbol;
             ++binding;
         } else if ((ins.opcode() == Opcode::call || variable_reference(ins)) &&
@@ -544,7 +557,7 @@ void LinkedPackage::release_programs(std::span<const std::size_t> active_program
         return;
 #if REGML_WII || REGML_DSI || REGML_LOW_MEMORY
 #if REGML_DSI
-    constexpr std::size_t retained_program_limit = 256 * 1024;
+    constexpr std::size_t retained_program_limit = 1024 * 1024;
 #else
     constexpr std::size_t retained_program_limit = 1024 * 1024;
 #endif

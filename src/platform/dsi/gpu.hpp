@@ -23,6 +23,17 @@ struct DsiTexHandle {
     int used_h = 0;
 };
 
+struct DsiSubQuad {
+    std::int32_t x_q8 = 0;
+    std::int32_t y_q8 = 0;
+    std::int32_t w_q8 = 0;
+    std::int32_t h_q8 = 0;
+    std::int16_t s0_q4 = 0;
+    std::int16_t t0_q4 = 0;
+    std::int16_t s1_q4 = 0;
+    std::int16_t t1_q4 = 0;
+};
+
 DsiTexHandle dsi_gpu_resolve_cached_image(std::uint64_t key);
 void dsi_gpu_draw_sub_quad_fixed(int gl_id,
                                  std::int32_t x_q8,
@@ -35,6 +46,18 @@ void dsi_gpu_draw_sub_quad_fixed(int gl_id,
                                  std::int16_t t1_q4,
                                  unsigned tint,
                                  std::uint8_t alpha8) noexcept;
+// Draws several sub-quads sharing one texture, tint and alpha. Full-alpha/opaque
+// quads are submitted as a single primitive stream; translucent quads keep the
+// per-polygon IDs of dsi_gpu_draw_sub_quad_fixed so blending order is unchanged.
+void dsi_gpu_draw_sub_quads_fixed(int gl_id,
+                                  const DsiSubQuad *quads,
+                                  std::size_t count,
+                                  unsigned tint,
+                                  std::uint8_t alpha8) noexcept;
+// Picks the largest aspect-preserving source dimensions <= (width, height)
+// that fit one 4bpp palette texture in the DSi VRAM budget. Used to scale
+// oversized font atlases.
+bool dsi_gpu_font_atlas_size(int width, int height, int &upload_w, int &upload_h) noexcept;
 
 bool dsi_gpu_cached_image(int width,
                           int height,

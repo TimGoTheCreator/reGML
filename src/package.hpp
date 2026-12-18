@@ -32,12 +32,11 @@ struct StringRecord {
     std::uint32_t record_offset = 0, length = 0;
 };
 struct CodeEntry {
-    std::size_t record_offset = 0;
     std::uint32_t name_pointer = 0;
     std::size_t bytecode_offset = 0, bytecode_length = 0;
+    std::uint32_t entry_offset = 0;
     std::uint16_t locals = 0, arguments = 0;
     bool locals_flag = false;
-    std::uint32_t entry_offset = 0;
 };
 class Package {
   public:
@@ -88,6 +87,11 @@ class Package {
     // STRG record indices are enough for the sorted pointer lookup; storing
     // another pointer for each one would cost 4 bytes per string
     std::vector<std::uint32_t> string_lookup_;
+    // File-backed low-memory layout: sorted pointer table means strings_ is
+    // already in lookup order, and contiguous records let string_at derive
+    // the compact-buffer offset without a per-string offset table.
+    bool string_data_sequential_ = false;
+    std::size_t string_records_origin_ = 0;
     std::vector<CodeEntry> code_;
     std::unordered_map<std::uint32_t, std::vector<std::string_view>> asset_tags_;
     std::unordered_map<std::string, std::vector<std::uint32_t>> texture_groups_;

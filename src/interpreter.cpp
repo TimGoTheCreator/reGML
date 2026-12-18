@@ -709,41 +709,41 @@ std::string value_text(const Value &value) {
     return out.str();
 }
 double value_number(const Value &value) {
-    if (const auto integer = value_get_if<std::int32_t>(&value))
-        return *integer;
-    if (const auto real = value_get_if<double>(&value))
-        return *real;
-    if (const auto boolean = value_get_if<bool>(&value))
-        return *boolean ? 1 : 0;
+    if (value.is_int32())
+        return value.as_int32();
+    if (value.is_double())
+        return value.as_double();
+    if (value.is_bool())
+        return value.as_bool() ? 1 : 0;
     const char *type = "value";
     if (value_is_string(value))
         type = "string";
-    else if (value_holds<std::monostate>(value))
+    else if (value.is_monostate())
         type = "undefined";
-    else if (value_holds<ArrayPtr>(value))
+    else if (value.is_array())
         type = "array";
-    else if (value_holds<FunctionReference>(value) || value_holds<CallablePtr>(value))
+    else if (value.is_func_ref() || value.is_callable())
         type = "function";
-    else if (value_holds<StructPtr>(value))
+    else if (value.is_struct())
         type = "struct";
     throw Error(ErrorKind::vm, std::string("numeric argument requires a scalar number (got ") + type + ")");
 }
 bool value_truthy(const Value &value) {
-    if (const auto integer = value_get_if<std::int32_t>(&value))
+    if (value.is_int32())
         // GameMaker treats numeric values <= 0.5 (including 0, unset alarms -1,
         // and noone -4) as false.
-        return *integer > 0;
-    if (const auto real = value_get_if<double>(&value))
-        return *real > 0.5;
-    if (const auto boolean = value_get_if<bool>(&value))
-        return *boolean;
-    if (const auto *string = value_get_if<std::string>(&value))
-        return !string->empty();
-    if (const auto string = value_get_if<PackageString>(&value))
-        return !string->value.empty();
-    if (value_holds<std::monostate>(value))
+        return value.as_int32() > 0;
+    if (value.is_double())
+        return value.as_double() > 0.5;
+    if (value.is_bool())
+        return value.as_bool();
+    if (value.is_heap_string())
+        return !value.as_heap_string().empty();
+    if (value.is_pkg_string())
+        return !value.as_pkg_string().value.empty();
+    if (value.is_monostate())
         return false;
-    if (value_holds<FunctionReference>(value))
+    if (value.is_func_ref())
         return true;
     if (const auto callable = value_get_if<CallablePtr>(&value))
         return static_cast<bool>(*callable);

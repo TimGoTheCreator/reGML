@@ -26,6 +26,9 @@ class GameAssets {
         bool precise = false;
         bool dynamic = false, valid = true;
         std::size_t mask_offset = 0, mask_count = 0;
+#if REGML_DSI
+        std::size_t mask_source = 0;
+#endif
     };
     struct SpriteFrameInfo {
         int x = 0, y = 0, width = 0, height = 0, texture = -1;
@@ -254,6 +257,9 @@ class GameAssets {
     std::vector<Sprite> sprites_;
     std::vector<std::uint32_t> sprite_frame_regions_;
     std::vector<std::uint8_t> mask_data_;
+#if REGML_DSI
+    mutable std::vector<std::unique_ptr<std::vector<std::uint8_t>>> mask_cache_;
+#endif
     std::vector<Page> pages_;
     Page scratch_page_;
     Page scratch_region_;
@@ -338,7 +344,9 @@ class GameAssets {
                                           int rh,
                                           std::vector<std::uint16_t> &out,
                                           int *out_w = nullptr,
-                                          int *out_h = nullptr);
+                                          int *out_h = nullptr,
+                                          int target_w = 0,
+                                          int target_h = 0);
     bool read_dsi_texpack_region(int page_id,
                                  int rx,
                                  int ry,

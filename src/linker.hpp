@@ -28,7 +28,12 @@ struct LinkedPackage {
     std::vector<std::size_t> code_to_program;
     std::vector<std::size_t> program_code_entries;
     bool shared_code = false;
-    std::vector<std::uint32_t> reference_symbols;
+#if REGML_DSI
+    using ReferenceSymbol = std::uint16_t;
+#else
+    using ReferenceSymbol = std::uint32_t;
+#endif
+    std::vector<ReferenceSymbol> reference_symbols;
     std::vector<std::uint32_t> reference_addresses;
     std::vector<ProgramReferenceRange> program_reference_ranges;
     bool lazy_programs = false;
